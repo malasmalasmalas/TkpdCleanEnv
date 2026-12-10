@@ -1,0 +1,27 @@
+# Gradle & build artifacts
+.gradle/
+build/
+app/build/
+app/.cxx/
+captures/
+*.ap_
+*.apk
+*.aab
+*.dex
+*.idsig
+
+# Local machine paths & IDE files
+local.properties
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Signing keystores & secrets
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+signing.properties

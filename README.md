@@ -1,0 +1,212 @@
+# TkpdCleanEnv
+
+Modul **Vector / LSPosed** hybrid (**Java Xposed Hook + Native ELF PLT/GOT & `dlsym` Hook**) untuk menyembunyikan sinyal Developer Options, USB Debugging (`adbd`), koneksi kabel USB, HTTP Proxy, VPN, Root, dan Hooking Framework secara per-proses khusus pada aplikasi target **Tokopedia Android (`com.tokopedia.tkpd`)**.
+
+Modul ini dirancang agar perangkat tetap bisa dikontrol lewat **ADB / QtScrcpy** dan tetap bisa memakai lingkungan analisis jaringan tanpa harus mematikan USB Debugging secara global, sekaligus menjaga integritas segmen `.text` milik `libc.so` dan `libmetasec_ov.so`.
+
+---
+
+## Ringkasan Modul
+
+| Properti | Nilai |
+|---|---|
+| Nama Modul / Label Aplikasi | `System Audio Helper` |
+| Application ID | `id.tkpd.cleanenv` |
+| Versi Saat Ini | `1.1` (`versionCode = 2`) |
+| Entry Point Xposed | `id.tkpd.cleanenv.TkpdCleanHook` (`assets/xposed_init`) |
+| Native Library | `libcleanenv.so` (`arm64-v8a`, `armeabi-v7a`, page alignment 16 KB, uncompressed di APK) |
+| Target Scope Default | `com.tokopedia.tkpd` (`res/values/arrays.xml`) |
+| Minimum Android SDK | Android 8.0 (`minSdk = 26`), `compileSdk = 35`, `targetSdk = 35` |
+| Xposed API | `de.robv.android.xposed:api:82` (kompatibel dengan Vector / JingMatrix LSPosed & LSPosed modern) |
+
+---
+
+## Target Aplikasi & Peta Titik Deteksi
+
+Target utama yang dianalisis secara statis dan menjadi acuan implementasi modul ini adalah:
+
+- **Package Name:** `com.tokopedia.tkpd`
+- **Versi Acuan Analisis:** `v45.0.3` (`versionCode = 450003`, `manifest_version_code = 320450003`)
+
+Daftar komponen dan titik deteksi yang diverifikasi dari hasil analisis DEX (`classes11.dex`, `classes15.dex`, `classes17.dex`, `classes25.dex`) serta tabel simbol ELF native:
+
+| Komponen / Library | Sumber Bukti | Sinyal / API yang Dibaca | Penanganan di TkpdCleanEnv |
+|---|---|---|---|
+| **PIPO Probe (`LX/Ygi;` / `PipoProbeSdkConfigSettings`)** | `classes17.dex` (dikirim ke `POST pay.tokopediax.com/security/v1/psd/sample_info`) | `is_developer_mode` (`Settings.Global` `development_settings_enabled`), `is_debugger` (`adb_enabled`), `is_usb_linking` (broadcast `android.hardware.usb.action.USB_STATE` ekstra `connected`), `is_bootloader` (`ro.boot.flash.locked`, `ro.boot.verifiedbootstate`), `is_root` (`X/U7K.LJIJJLI()`), `is_hook` (`PackageManager`: `io.va.exposed`, `com.topjohnwu.magisk`, `de.robv.android.xposed.installer`), `is_proxy` (`http.proxyHost`/`http.proxyPort`), `is_vpn` (`NetworkInterface` `tun0`/`tun1`) | Dihook penuh di lapisan Java (`TkpdCleanHook.java`) dan didukung lapisan native (`libcleanenv.so`). |
+| **Akamai BMP (`X/U8X.java` / `CYFMonitor`)** | `classes15.dex` | `Settings.Global.getInt(contentResolver, "adb_enabled", 0)` yang masuk ke payload `X-acf-sensor-data` | Dihook pada `Settings$Global.getInt` dan `getIntForUser` agar mengembalikan `0`. |
+| **Root Helper (`X/U7K.java`)** | `classes15.dex` | `Build.TAGS` (`test-keys`), `/system/app/Superuser.apk`, `Runtime.getRuntime().exec` (`which su`, `busybox which su`), pembacaan `/proc/<pid>/status` dan `/proc/<pid>/limits` | `Build.TAGS` dinormalisasi ke `release-keys`, `File.exists` dan `Runtime.exec` dicegat di Java, serta `/proc/<pid>/status` disanitasi di native. |
+| **Legacy Device Fingerprint (`X/M7F.java` / `FingerPrintNew`)** | `classes11.dex` | `Build.TAGS` (`test-keys`), pengecekan 10+ path biner `su` dan `Superuser.apk` | Ditutup melalui normalisasi `Build.TAGS`, `File.exists`, serta `open`/`stat`/`access` di native. |
+| **MetaSec (`libmetasec_ov.so` & `ms.bd.o.*`)** | Simbol ELF `libmetasec_ov.so`, `ms/bd/o/h2.java`, `n2.java`, `o1.java`, `p1.java`, `d0.java` | Checksum `.text` saat `JNI_OnLoad`; anti-debug `fork()` + `prctl` + `ptrace(PTRACE_TRACEME)` + scan `/proc/<pid>/task`; impor `__system_property_find`, `__system_property_read`, `open`/`fopen`/`stat`/`access`/`readlink`/`opendir`/`readdir`, `dlopen`/`dlsym`; inspeksi stack trace setiap 30 panggilan `onCallToAddSecurityFactor` (`ms.bd.o.n2`, `o1`, `p1`) | Tidak menyentuh byte `.text` `libmetasec_ov.so` ataupun `libc.so`; tidak meng-hook kelas `ms.bd.o.*` agar frame hook tidak masuk ke stack trace; mencegat impor via PLT/GOT & `dlsym` dan membatasi filter `/proc` ke `getpid()` agar proses child `fork()` tidak terganggu. |
+| **OECSec (`liboecsec_ov.so` & `cs.bd.o.*`)** | Simbol ELF `liboecsec_ov.so`, `cs/bd/o/a1.java`, `b1.java`, `r.java` | Impor `__system_property_find`, `__system_property_read`, `open`/`fopen`/`stat`/`access`/`readlink`/`opendir`/`readdir`, `fork`/`prctl`/`kill`; inspeksi stack trace di `cs.bd.o.a1`/`b1` | Dicegat via PLT/GOT & `dlsym` tanpa menyentuh `cs.bd.o.*`. |
+| **Library Native Lain dalam Scope GOT** | `is_target_module()` pada `tkpd_cleanenv.cpp` | `libEncryptor.so`, `libbd-install.so`, `libbdsword.so`, `libttcrypto.so`, `libpipo-security-sdk.so`, `libbcabridgelibrary.so`, `libsscronet.so`, serta seluruh `.so` di bawah `/data/` | Seluruh `.so` aplikasi di `/data/` otomatis dipindai dan dipatch ulang slot GOT-nya saat `JNI_OnLoad`, `dlopen`, `android_dlopen_ext`, dan `Runtime.loadLibrary0`. |
+
+---
+
+## Metode & Arsitektur Teknis
+
+Modul bekerja dalam dua lapisan di dalam proses `com.tokopedia.tkpd`, ditambah satu skrip opsional untuk KernelSU Next / SUSFS.
+
+### 1. Lapisan Java (Vector / LSPosed Hook)
+
+Diimplementasikan di [`app/src/main/java/id/tkpd/cleanenv/TkpdCleanHook.java`](app/src/main/java/id/tkpd/cleanenv/TkpdCleanHook.java). Modul menggunakan `IXposedHookZygoteInit` untuk mencatat path APK modul (`sModuleApkPath`), lalu pada `IXposedHookLoadPackage.handleLoadPackage` langsung memfilter ketat agar hanya aktif bila `lpparam.packageName.equals("com.tokopedia.tkpd")`.
+
+Mekanisme yang dipasang di lapisan Java:
+
+1. **Pemuatan & Penyegaran Native Otomatis**
+   - Memuat `libcleanenv.so` langsung dari APK (`<module.apk>!/lib/<abi>/libcleanenv.so` atau fallback `lib/<arch>/libcleanenv.so`) karena `android:extractNativeLibs="false"` dan `useLegacyPackaging = false`.
+   - Memanggil `nativeInitHooks()` saat inisialisasi, serta meng-hook `Runtime.loadLibrary0`, `Runtime.load0`, `System.loadLibrary`, dan `System.load` untuk memanggil `nativeRefreshHooks()` setiap kali aplikasi memuat `.so` tambahan secara dinamis.
+2. **Developer Options, ADB, & Pengaturan Proxy (`Settings$Global`, `Settings$Secure`, `Settings$System`)**
+   - Meng-hook `getInt`, `getIntForUser`, `getString`, dan `getStringForUser`.
+   - Kunci `adb_enabled`, `development_settings_enabled`, `adb_wifi_enabled` dikembalikan `0` (int) atau `"0"` (String).
+   - Kunci proxy (`http_proxy`, `global_http_proxy_host`, `global_http_proxy_port`, `global_http_proxy_exclusion_list`, `global_proxy_pac_url`, `wifi_http_proxy_host`, `wifi_http_proxy_port`) dikembalikan `null`.
+3. **SystemProperties & Build Tags**
+   - Meng-hook `android.os.SystemProperties` (`get`, `getInt`, `getBoolean`) untuk 16 properti:
+     - USB / ADB: `init.svc.adbd=stopped`, `sys.usb.state=mtp`, `sys.usb.config=mtp`, `persist.sys.usb.config=mtp`
+     - Debug / Security: `ro.debuggable=0`, `ro.secure=1`, `ro.adb.secure=1`
+     - Bootloader / Verified Boot: `ro.boot.flash.locked=1`, `ro.boot.verifiedbootstate=green`, `ro.boot.vbmeta.device_state=locked`, `ro.boot.warranty_bit=0`, `ro.vendor.boot.warranty_bit=0`, `ro.is_ever_orange=0`
+     - Build / Proxy: `ro.build.tags=release-keys`, `ro.build.type=user`, `net.gprs.http-proxy=""`
+   - Mengubah field statis `android.os.Build.TAGS` dari `"test-keys"` menjadi `"release-keys"`.
+4. **Debugger & Status Kabel USB**
+   - Meng-hook `android.os.Debug.isDebuggerConnected()` dan `waitingForDebugger()` agar selalu `false`.
+   - Meng-hook `android.content.Intent.getBooleanExtra(String, boolean)` khusus untuk sticky broadcast `android.hardware.usb.action.USB_STATE` dengan kunci `"connected"` agar mengembalikan `false`.
+5. **JVM Proxy Properties & ProxySelector**
+   - Meng-hook `java.lang.System.getProperty` dan `getProperties` untuk menghapus 12 kunci proxy (`http.proxyHost`, `http.proxyPort`, `https.proxyHost`, `https.proxyPort`, `socksProxyHost`, `socksProxyPort`, `proxyHost`, `proxyPort`, `http.proxySet`, `https.proxySet`, `http.nonProxyHosts`, `https.nonProxyHosts`).
+   - Meng-hook `java.net.ProxySelector.getDefault()` dan method `select(...)` pada implementasi aktif agar mengembalikan `[Proxy.NO_PROXY]`.
+6. **Penyembunyian VPN & Proxy Android Networking**
+   - `ConnectivityManager.getDefaultProxy()` -> `null`; `getNetworkInfo(17 / TYPE_VPN)` -> `null`.
+   - `LinkProperties.getHttpProxy()` -> `null`.
+   - `NetworkInfo.getType()` (`17` -> `0`) dan `getTypeName()` (`"VPN"` -> `"MOBILE"`).
+   - `NetworkCapabilities.hasTransport(4 / TRANSPORT_VPN)` -> `false`; `hasCapability(15 / NET_CAPABILITY_NOT_VPN)` -> `true`; `getTransportTypes()` membuang nilai `4`.
+   - `NetworkInterface.getName()` / `getDisplayName()` mengubah interface `tun*`, `tap*`, `ppp*`, `wg*`, `ipsec*` menjadi `"rmnet_data0"`; `isVirtual()` -> `false`; `getByName(...)` -> `null`.
+7. **PackageManager Filtering**
+   - Meng-hook `ApplicationPackageManager.getPackageInfo` dan `getApplicationInfo` untuk melempar `PackageManager.NameNotFoundException`.
+   - Meng-hook `getInstalledPackages`, `getInstalledPackagesAsUser`, `getInstalledApplications`, dan `getInstalledApplicationsAsUser` untuk menghapus entri paket berikut dari daftar hasil:
+     - Root / Su Manager: Magisk (`com.topjohnwu.magisk`, `io.github.vvb2060.magisk`, `io.github.huskydg.magisk`), KernelSU / KSU Next (`me.weishu.kernelsu`, `com.rifsxd.ksunext`, `io.github.a13e300.ksuwebui`), APatch (`me.bmax.apatch`).
+     - Hooking / HMA: Xposed, VirtualXposed, LSPosed, Vector (`de.robv.android.xposed.installer`, `io.va.exposed`, `org.lsposed.manager`, `io.github.lsposed.manager`, `org.matrix.lsposed`, `org.jingmatrix.lsposed`, `com.android.vector`, `org.lsposed.vector`, `me.weishu.exp`, `com.tsng.hidemyapplist`), dan modul sendiri (`id.tkpd.cleanenv`).
+     - Sniffer / Capture: Reqable (`com.reqable.android`, `com.reqable.android.pro`), SSL Capture, HttpCanary, Charles, HTTP Toolkit, PCAP Remote.
+8. **Root Shell & File Existence**
+   - Meng-hook `Runtime.exec` untuk mengganti perintah yang mengandung `which su` menjadi `"true"`.
+   - Meng-hook `File.exists()` agar mengembalikan `false` untuk 12 path biner `su` / `Superuser.apk` serta path yang mengandung `/data/adb`, `cacerts_bak`, `fs_srv`, `reqable`, `ksunext`, `kernelsu`, `lsposed`.
+
+---
+
+### 2. Lapisan Native (ELF PLT/GOT & `dlsym` Hook)
+
+Diimplementasikan di [`app/src/main/cpp/tkpd_cleanenv.cpp`](app/src/main/cpp/tkpd_cleanenv.cpp) dan dikompilasi menjadi `libcleanenv.so` dengan `-O2 -fvisibility=hidden -fno-exceptions -fno-rtti -Wl,-z,max-page-size=16384`.
+
+#### Cara Kerja Patching PLT/GOT
+
+Alih-alih memasang inline hook yang menimpa instruksi fungsi pada segmen `.text` (yang langsung memicu gagal checksum `JNI_OnLoad` di `libmetasec_ov.so` atau deteksi CRC pada `libc.so`), `libcleanenv.so` menggunakan teknik **ELF GOT/PLT relocation patching**:
+
+1. Memanggil `dl_iterate_phdr` untuk mengiterasi seluruh shared object yang termuat di ruang alamat proses.
+2. Menyaring target lewat `is_target_module()`: melewati modul sendiri (`cleanenv`) dan seluruh library sistem (`/system/`, `/apex/`, `/vendor/`, `/product/`, `/system_ext/`, `/odm/`), dan hanya memproses library aplikasi di `/data/` serta daftar library keamanan/jaringan target (`libmetasec_ov.so`, `liboecsec_ov.so`, `libEncryptor.so`, `libbd-install.so`, `libbdsword.so`, `libttcrypto.so`, `libpipo-security-sdk.so`, `libbcabridgelibrary.so`, `libsscronet.so`).
+3. Membaca program header `PT_DYNAMIC` dan `PT_GNU_RELRO`, lalu menelusuri tabel relokasi `DT_JMPREL`, `DT_REL`, dan `DT_RELA` untuk tipe `R_AARCH64_JUMP_SLOT` / `R_AARCH64_GLOB_DAT` / `R_AARCH64_ABS64` (ARM64) serta `R_ARM_JUMP_SLOT` / `R_ARM_GLOB_DAT` / `R_ARM_ABS32` (ARMv7).
+4. Untuk setiap simbol yang cocok, membuka sementara proteksi halaman GOT menjadi `PROT_READ | PROT_WRITE` via `mprotect`, mengganti pointer slot ke wrapper di `libcleanenv.so`, memanggil `__builtin___clear_cache`, lalu mengembalikan halaman di rentang `PT_GNU_RELRO` menjadi `PROT_READ`.
+5. Wrapper di dalam `libcleanenv.so` memanggil fungsi `libc` asli secara langsung (karena GOT milik `libcleanenv.so` sendiri tidak dipatch), dan mencegat `dlopen`, `android_dlopen_ext`, serta `dlsym` untuk menangani simbol yang di-resolve secara dinamis saat runtime.
+
+#### Daftar 33 Simbol Native yang Dicegat
+
+| Kategori | Simbol yang Dicegat | Perilaku |
+|---|---|---|
+| **System Properties (4)** | `__system_property_get`, `__system_property_find`, `__system_property_read`, `__system_property_read_callback` | Memalsukan 16 properti boot/USB/debug/proxy yang sama dengan lapisan Java, termasuk pelacakan pointer `prop_info*` untuk pasangan `find` -> `read` dan trampoline callback. |
+| **Filesystem & Path Hiding (15)** | `openat`, `__openat`, `open`, `open64`, `fopen`, `opendir`, `access`, `faccessat`, `stat`, `stat64`, `lstat`, `lstat64`, `fstatat`, `fstatat64`, `newfstatat` | Mengembalikan `-1` (`errno = ENOENT`) untuk 13 path `su`/`Superuser.apk`/`/dev/socket/ksud` serta substring `/data/adb`, `cacerts_bak`, `fs_srv`, `frida*`, `cleanenv`, `liblspd`, `lsplant`, `kernelsu`, `ksunext`, `apatch`, `reqable`. Menangani argumen `mode_t` secara akurat untuk `O_CREAT` dan `O_TMPFILE`, serta memisahkan `stat64`/`lstat64`/`fstatat64` untuk keamanan ABI 32-bit. |
+| **Sanitasi `/proc` Scoped `getpid()` (6)** | `read`, `fgets`, `close`, `fclose`, `readlink`, `readlinkat` | Melacak FD dan `FILE*` khusus untuk `/proc/self/*`, `/proc/<getpid()>/*`, `/proc/mounts`, `/proc/net/tcp*`, `/proc/net/route`, `/proc/net/if_inet6`, `/proc/net/dev`, dan `/proc/net/fib_trie`. Menulis ulang `TracerPid` ke `0`, port `:69A2` ke `:0000`, nama interface VPN (`tun0`/`tun1`/`ppp0`/`wg0`), dan token sensitif di `maps`/`mounts`/`comm`/`cmdline`/`fd` menggunakan penggantian *shrink-in-place* (`len(replacement) <= len(needle)`) agar aman dari buffer overflow. |
+| **Jaringan VPN & Shell Native (5)** | `ioctl`, `getifaddrs`, `if_nametoindex`, `if_indextoname`, `popen` | Menyembunyikan atau mengganti nama interface `tun*`/`tap*`/`ppp*`/`wg*` pada query `SIOCGIF*`, `SIOCGIFCONF`, `getifaddrs`, dan `if_nametoindex`/`if_indextoname`; menetralkan `popen` untuk perintah `which su`/`magisk`/`ksud`/`frida`/`xposed` dan menyaring output `ip`/`ifconfig`/`netcfg`/`/proc/net`. |
+| **Dynamic Linker (3)** | `dlopen`, `android_dlopen_ext`, `dlsym` | Memicu `refresh_got_hooks()` setelah pemuatan `.so` baru dan mengembalikan fungsi wrapper saat aplikasi me-resolve simbol sensitif lewat `dlsym`. |
+
+---
+
+### 3. Skrip Pendamping KernelSU Next + SUSFS (Opsional)
+
+Tersedia di [`scripts/ksu_props_and_hide.sh`](scripts/ksu_props_and_hide.sh).
+
+- **Mode default (aman untuk ADB & QtScrcpy):** hanya menjalankan `resetprop -n` untuk properti statis `ro.*` (`ro.debuggable`, `ro.secure`, `ro.adb.secure`, `ro.boot.flash.locked`, `ro.boot.verifiedbootstate`, `ro.boot.vbmeta.device_state`, `ro.boot.warranty_bit`, `ro.vendor.boot.warranty_bit`, `ro.is_ever_orange`, `ro.build.tags`, `ro.build.type`, `net.gprs.http-proxy`) tanpa menyentuh `persist.sys.usb.config` atau `sys.usb.*`.
+- **Flag `--include-usb` (opsional):** menambahkan `resetprop -n` in-memory untuk `init.svc.adbd`, `sys.usb.state`, dan `sys.usb.config` tanpa mengubah `persist.sys.usb.config`. Umumnya tidak diperlukan karena `TkpdCleanEnv` sudah memalsukan properti tersebut secara per-proses.
+- **Integrasi SUSFS:** mendeteksi biner `ksu_susfs` secara otomatis dan mendaftarkan path sensitif (`/data/adb`, `/data/local/tmp/cacerts_bak`, `/data/local/tmp/fs_srv`, `/system/app/Superuser.apk`, `/dev/socket/ksud`) via `add_sus_path` jika kernel sudah di-patch SUSFS.
+
+---
+
+## Cara Pemasangan
+
+1. Unduh file `TkpdCleanEnv-v1.1.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
+2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.1.apk` atau pasang langsung dari perangkat).
+3. Buka **Vector / LSPosed Manager** -> menu **Modules** -> aktifkan **System Audio Helper** (`id.tkpd.cleanenv`).
+4. Pastikan scope modul **hanya mencentang `com.tokopedia.tkpd`**.
+5. *(Direkomendasikan pada KernelSU Next + SUSFS)*:
+   - Aktifkan `umount` untuk `com.tokopedia.tkpd` di KernelSU Manager.
+   - Jalankan [`scripts/ksu_props_and_hide.sh`](scripts/ksu_props_and_hide.sh) sebagai root bila ingin menyelaraskan properti statis `ro.*` dan `sus_path`.
+6. Lakukan **Force Stop** pada `com.tokopedia.tkpd`, lalu buka kembali aplikasi.
+
+---
+
+## Cara Build dari Source
+
+Keystore signing (`.jks`) dan file `local.properties` sengaja dikecualikan lewat `.gitignore`. Untuk build ulang dari source:
+
+### Prasyarat
+- JDK 17 atau JDK 21
+- Android SDK (`platforms;android-35`, `build-tools;35.0.0`, `cmake;3.22.1`)
+- Android NDK r27 (`27.3.13750724` atau tentukan sendiri lewat `-PndkPath` / `ANDROID_NDK_HOME` dan `-PndkVersion`)
+- Gradle 8.7
+
+### Langkah Build
+
+```bash
+# 1. Atur lokasi SDK & NDK (contoh)
+export ANDROID_HOME=/path/to/android-sdk
+export ANDROID_NDK_HOME=/path/to/android-ndk-r27d
+
+# 2. Build APK release unsigned
+gradle assembleRelease --no-daemon
+
+# 3. Align & sign APK dengan keystore milik sendiri
+zipalign -f -p 4 \
+  app/build/outputs/apk/release/app-release-unsigned.apk \
+  TkpdCleanEnv-v1.1-aligned.apk
+
+apksigner sign \
+  --ks /path/to/your-release.jks \
+  --ks-key-alias your-alias \
+  --out TkpdCleanEnv-v1.1.apk \
+  TkpdCleanEnv-v1.1-aligned.apk
+
+# 4. Verifikasi signature v2/v3
+apksigner verify --verbose TkpdCleanEnv-v1.1.apk
+```
+
+---
+
+## Batasan Teknis & Status Verifikasi
+
+- **Raw syscall (`svc #0`):** Hook PLT/GOT di userspace hanya mencegat pemanggilan melalui tabel impor `libc`/`libdl` dan `dlsym`. Jika library native membaca `/proc/self/maps` atau `/proc/self/mounts` menggunakan instruksi `svc #0` langsung, penyembunyian harus didukung oleh kernel **SUSFS** dan `umount` KernelSU.
+- **Permukaan deteksi ART & GOT:** Setiap method Java yang di-hook oleh Vector/LSPlant mengalami perubahan `ArtMethod`, dan slot GOT yang dipatch menunjuk ke alamat `libcleanenv.so`. Jika perangkat sudah memakai kernel SUSFS penuh dan hanya membutuhkan proteksi Java minimal, konfigurasi dapat disederhanakan sesuai hasil uji di perangkat masing-masing.
+- **Cakupan modul:** Modul ini tidak menonaktifkan SSL pinning dan tidak memodifikasi protokol/signing request aplikasi.
+- **Status verifikasi build:** Source `v1.1` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.1.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
+
+---
+
+## Struktur Repositori
+
+```text
+.
+├── app/
+│   ├── build.gradle
+│   └── src/main/
+│       ├── AndroidManifest.xml
+│       ├── assets/xposed_init
+│       ├── cpp/
+│       │   ├── CMakeLists.txt
+│       │   └── tkpd_cleanenv.cpp
+│       ├── java/id/tkpd/cleanenv/
+│       │   └── TkpdCleanHook.java
+│       └── res/values/arrays.xml
+├── scripts/
+│   └── ksu_props_and_hide.sh
+├── build.gradle
+├── settings.gradle
+├── gradle.properties
+├── CHANGELOG.md
+└── README.md
+```
+
+Lihat riwayat perubahan lengkap di [CHANGELOG.md](CHANGELOG.md).
