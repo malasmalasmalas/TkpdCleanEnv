@@ -2,10 +2,14 @@ package id.tkpd.cleanenv;
 
 import android.os.Process;
 import android.util.Log;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -21,8 +25,10 @@ import de.robv.android.xposed.XposedHelpers;
  */
 final class TkpdTracer {
     private static final String LOG_TAG = "TkpdTrace";
+    private static final String HTTP_LOG_TAG = "TkpdHttp";
     private static final long MAX_LOG_BYTES = 25L * 1024L * 1024L;
     private static final int MAX_VAL_CHARS = 384;
+    private static final int MAX_HTTP_BODY_CHARS = 4096;
     private static final int CMD_STR_DECRYPT = 16777217; // 0x01000001 XOR string decryptor
 
     private static final String[] TRACE_DIRS = new String[]{
@@ -34,7 +40,9 @@ final class TkpdTracer {
     private static volatile boolean sEnabled;
     private static volatile boolean sVerbose;
     private static volatile String sLogPath;
+    private static volatile String sHttpLogPath;
     private static final Object WRITE_LOCK = new Object();
+    private static final Object HTTP_WRITE_LOCK = new Object();
     private static final ThreadLocal<Boolean> IN_TRACE = new ThreadLocal<>();
 
     private TkpdTracer() {
@@ -69,8 +77,17 @@ final class TkpdTracer {
                     fos.flush();
                 }
                 sLogPath = out.getAbsolutePath();
+                try {
+                    File httpOut = new File(dir, "tkpd_http.jsonl");
+                    try (FileOutputStream fos = new FileOutputStream(httpOut, true)) {
+                        fos.flush();
+                    }
+                    sHttpLogPath = httpOut.getAbsolutePath();
+                } catch (Throwable ignored) {
+                    sHttpLogPath = sLogPath;
+                }
                 sEnabled = true;
-                emit("java", "trace_init", "pid=" + Process.myPid() + " verbose=" + sVerbose + " log=" + sLogPath, null);
+                emit("java", "trace_init", "pid=" + Process.myPid() + " verbose=" + sVerbose + " log=" + sLogPath + " http=" + sHttpLogPath, null);
                 return true;
             } catch (Throwable ignored) {
             }
@@ -150,6 +167,7 @@ final class TkpdTracer {
         hookSecurityFactorAndFrameSign(cl);
         hookCryptoAndJniBridges(cl);
         hookPipoProbe(cl);
+        hookHttpTraffic(cl);
         hookStackTraceSanitizers(cl);
     }
 
@@ -340,6 +358,292 @@ final class TkpdTracer {
                 emit("java", "hook_ok", "ProbeService", null);
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isStaticMediaUrl(String url) {
+        if (url == null) return true;
+        String low = url.toLowerCase(Locale.ROOT);
+        int q = low.indexOf('?');
+        String path = (q >= 0) ? low.substring(0, q) : low;
+        return path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg")
+                || path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".svg")
+                || path.endsWith(".mp4") || path.endsWith(".m4a") || path.endsWith(".mp3")
+                || path.endsWith(".ttf") || path.endsWith(".otf") || path.endsWith(".woff")
+                || path.endsWith(".woff2") || path.endsWith(".ico") || path.endsWith(".zip");
+    }
+
+    private static String bytesToSafeText(byte[] data, int off, int len) {
+        if (data == null || len <= 0 || off < 0 || off >= data.length) return "";
+        int actual = Math.min(len, data.length - off);
+        int sample = Math.min(actual, 256);
+        int printable = 0;
+        for (int i = 0; i < sample; i++) {
+            int b = data[off + i] & 0xff;
+            if ((b >= 0x20 && b <= 0x7e) || b == '\n' || b == '\r' || b == '\t' || b >= 0x80) {
+                printable++;
+            }
+        }
+        if (sample > 0 && printable * 10 >= sample * 8) {
+            int take = Math.min(actual, MAX_HTTP_BODY_CHARS);
+            String text = new String(data, off, take, StandardCharsets.UTF_8);
+            return actual > take ? text + "...(" + actual + "B)" : text;
+        }
+        int hxLen = Math.min(actual, 64);
+        StringBuilder hx = new StringBuilder("bin[").append(actual).append("]:");
+        for (int i = 0; i < hxLen; i++) {
+            hx.append(String.format("%02x", data[off + i] & 0xff));
+        }
+        if (actual > hxLen) hx.append("...");
+        return hx.toString();
+    }
+
+    private static String extractOkHttpReqBody(Object reqBody) {
+        if (reqBody == null) return "";
+        try {
+            // Verified in Tokopedia v45.0.3 (classes15.dex): X.Uwa holds LIZJ=byte[], LIZLLL=offset, LIZIZ=length
+            Object raw = XposedHelpers.getObjectField(reqBody, "LIZJ");
+            if (raw instanceof byte[]) {
+                int len = XposedHelpers.getIntField(reqBody, "LIZIZ");
+                int off = XposedHelpers.getIntField(reqBody, "LIZLLL");
+                return bytesToSafeText((byte[]) raw, off, len);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object lenObj = XposedHelpers.callMethod(reqBody, "LIZ");
+            return "<body len=" + lenObj + ">";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String extractRetrofitHeaders(Object headersObj) {
+        if (!(headersObj instanceof List)) return "";
+        List<?> list = (List<?>) headersObj;
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        for (Object item : list) {
+            if (item == null) continue;
+            if (count++ > 30) {
+                sb.append("...");
+                break;
+            }
+            if (sb.length() > 0) sb.append(" | ");
+            try {
+                Object k = XposedHelpers.getObjectField(item, "LIZ");
+                Object v = XposedHelpers.getObjectField(item, "LIZIZ");
+                if (k != null) {
+                    sb.append(k).append(": ").append(truncate(String.valueOf(v), 256));
+                    continue;
+                }
+            } catch (Throwable ignored) {
+            }
+            sb.append(truncate(String.valueOf(item), 256));
+        }
+        return sb.toString();
+    }
+
+    private static void emitHttp(String src, String method, String url, int status,
+                                 String reqHeaders, String reqBody,
+                                 String respHeaders, String respBody) {
+        if (!sEnabled || isStaticMediaUrl(url)) return;
+        if (Boolean.TRUE.equals(IN_TRACE.get())) return;
+        IN_TRACE.set(Boolean.TRUE);
+        try {
+            if (sHttpLogPath != null) {
+                StringBuilder sb = new StringBuilder(512);
+                sb.append("{\"ts\":").append(System.currentTimeMillis());
+                sb.append(",\"pid\":").append(Process.myPid());
+                sb.append(",\"src\":\"").append(esc(src)).append("\"");
+                sb.append(",\"method\":\"").append(esc(method)).append("\"");
+                sb.append(",\"url\":\"").append(esc(truncate(url, 1024))).append("\"");
+                sb.append(",\"status\":").append(status);
+                if (reqHeaders != null && !reqHeaders.isEmpty()) {
+                    sb.append(",\"req_h\":\"").append(esc(truncate(reqHeaders, 2048))).append("\"");
+                }
+                if (reqBody != null && !reqBody.isEmpty()) {
+                    sb.append(",\"req_b\":\"").append(esc(truncate(reqBody, MAX_HTTP_BODY_CHARS))).append("\"");
+                }
+                if (respHeaders != null && !respHeaders.isEmpty()) {
+                    sb.append(",\"resp_h\":\"").append(esc(truncate(respHeaders, 2048))).append("\"");
+                }
+                if (respBody != null && !respBody.isEmpty()) {
+                    sb.append(",\"resp_b\":\"").append(esc(truncate(respBody, MAX_HTTP_BODY_CHARS))).append("\"");
+                }
+                sb.append("}\n");
+                String line = sb.toString();
+
+                synchronized (HTTP_WRITE_LOCK) {
+                    File out = new File(sHttpLogPath);
+                    if (out.exists() && out.length() >= MAX_LOG_BYTES) {
+                        File backup = new File(sHttpLogPath + ".1");
+                        if (backup.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            backup.delete();
+                        }
+                        //noinspection ResultOfMethodCallIgnored
+                        out.renameTo(backup);
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(out, true)) {
+                        fos.write(line.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            }
+            Log.i(HTTP_LOG_TAG, "[" + src + "] " + method + " " + status + " " + truncate(url, 220)
+                    + (reqBody != null && !reqBody.isEmpty() ? " req=" + truncate(reqBody, 160) : "")
+                    + (respBody != null && !respBody.isEmpty() ? " resp=" + truncate(respBody, 220) : ""));
+        } catch (Throwable ignored) {
+        } finally {
+            IN_TRACE.set(Boolean.FALSE);
+        }
+    }
+
+    /**
+     * In-process plaintext HTTP sniffer (works without Reqable, VPN, HTTP proxy, or CA cert):
+     * 1) ByteDance Retrofit2/TTNet Cronet (CallServerInterceptor.parseResponse)
+     * 2) Tokopedia OkHttp3 (OkHttp3SecurityFactorInterceptor & AkamaiBotInterceptor)
+     */
+    private static void hookHttpTraffic(ClassLoader cl) {
+        // 1. Retrofit2 / TTNet Cronet pipeline (oec16, pay.tokopediax.com, mssdk, gql via TTNet)
+        try {
+            Class<?> csi = XposedHelpers.findClassIfExists("com.bytedance.retrofit2.CallServerInterceptor", cl);
+            final Class<?> typedByteArrCls = XposedHelpers.findClassIfExists("com.bytedance.retrofit2.mime.TypedByteArray", cl);
+            if (csi != null) {
+                XposedBridge.hookAllMethods(csi, "parseResponse", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object rawResp = (param.args.length >= 1) ? param.args[0] : null;
+                            Object ssResp = param.getResult();
+                            Object req = null;
+                            try {
+                                req = XposedHelpers.getObjectField(param.thisObject, "mOriginalRequest");
+                            } catch (Throwable ignored) {
+                            }
+                            String method = "";
+                            String url = "";
+                            String reqHeaders = "";
+                            String reqBody = "";
+                            if (req != null) {
+                                method = String.valueOf(XposedHelpers.callMethod(req, "getMethod"));
+                                url = String.valueOf(XposedHelpers.callMethod(req, "getUrl"));
+                                reqHeaders = extractRetrofitHeaders(XposedHelpers.callMethod(req, "getHeaders"));
+                                Object typedOut = XposedHelpers.callMethod(req, "getBody");
+                                if (typedOut != null) {
+                                    if (typedByteArrCls != null && typedByteArrCls.isInstance(typedOut)) {
+                                        byte[] b = (byte[]) XposedHelpers.callMethod(typedOut, "getBytes");
+                                        reqBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
+                                    } else {
+                                        Object lenObj = XposedHelpers.callMethod(typedOut, "length");
+                                        long len = (lenObj instanceof Number) ? ((Number) lenObj).longValue() : -1L;
+                                        if (len > 0 && len <= 32768L) {
+                                            ByteArrayOutputStream baos = new ByteArrayOutputStream((int) len);
+                                            XposedHelpers.callMethod(typedOut, "writeTo", baos);
+                                            byte[] b = baos.toByteArray();
+                                            reqBody = bytesToSafeText(b, 0, b.length);
+                                        }
+                                    }
+                                }
+                                if (reqBody.isEmpty()) {
+                                    reqBody = extractOkHttpReqBody(XposedHelpers.callMethod(req, "getRequestBody"));
+                                }
+                            }
+                            int status = 0;
+                            String respHeaders = "";
+                            String respBody = "";
+                            if (rawResp != null) {
+                                Object rawUrl = XposedHelpers.getObjectField(rawResp, "LIZ");
+                                if ((url == null || url.isEmpty() || "null".equals(url)) && rawUrl != null) {
+                                    url = String.valueOf(rawUrl);
+                                }
+                                status = XposedHelpers.getIntField(rawResp, "LIZIZ");
+                                respHeaders = extractRetrofitHeaders(XposedHelpers.getObjectField(rawResp, "LIZLLL"));
+                                Object rawBody = XposedHelpers.getObjectField(rawResp, "LJ");
+                                if (rawBody != null && typedByteArrCls != null && typedByteArrCls.isInstance(rawBody)) {
+                                    byte[] b = (byte[]) XposedHelpers.callMethod(rawBody, "getBytes");
+                                    respBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
+                                }
+                            }
+                            if (respBody.isEmpty() && ssResp != null) {
+                                Object parsed = XposedHelpers.getObjectField(ssResp, "LIZIZ");
+                                if (parsed != null) {
+                                    respBody = truncate(String.valueOf(parsed), MAX_HTTP_BODY_CHARS);
+                                } else {
+                                    Object errBody = XposedHelpers.getObjectField(ssResp, "LIZJ");
+                                    if (errBody != null && typedByteArrCls != null && typedByteArrCls.isInstance(errBody)) {
+                                        byte[] b = (byte[]) XposedHelpers.callMethod(errBody, "getBytes");
+                                        respBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
+                                    }
+                                }
+                            }
+                            emitHttp("retrofit2", method, url, status, reqHeaders, reqBody, respHeaders, respBody);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                emit("java", "hook_ok", "CallServerInterceptor.parseResponse", null);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 2. OkHttp3 pipeline (gql.tokopedia.com & Akamai-protected endpoints)
+        String[][] ok3Targets = new String[][]{
+                {"com.bytedance.frameworks.baselib.network.http.ok3.impl.OkHttp3SecurityFactorInterceptor", "ok3_sec"},
+                {"com.tokopedia.akamai_bot_lib.interceptor.AkamaiBotInterceptor", "ok3_akamai"}
+        };
+        for (final String[] entry : ok3Targets) {
+            try {
+                Class<?> cls = XposedHelpers.findClassIfExists(entry[0], cl);
+                if (cls == null) continue;
+                final String srcTag = entry[1];
+                XposedBridge.hookAllMethods(cls, "intercept", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object resp = param.getResult();
+                            if (resp == null) return;
+                            Object req = XposedHelpers.getObjectField(resp, "LL");
+                            if (req == null && param.args.length >= 1 && param.args[0] != null) {
+                                req = XposedHelpers.callMethod(param.args[0], "request");
+                            }
+                            if (req == null) return;
+                            String url = String.valueOf(XposedHelpers.callMethod(req, "url"));
+                            if (isStaticMediaUrl(url)) return;
+                            String method = String.valueOf(XposedHelpers.callMethod(req, "method"));
+                            Object reqHdrObj = XposedHelpers.callMethod(req, "headers");
+                            String reqHeaders = reqHdrObj != null ? reqHdrObj.toString().replace('\n', ' ') : "";
+                            String reqBody = extractOkHttpReqBody(XposedHelpers.callMethod(req, "body"));
+
+                            int status = XposedHelpers.getIntField(resp, "LLFII");
+                            Object respHdrObj = XposedHelpers.getObjectField(resp, "LLIFFJFJJ");
+                            String respHeaders = respHdrObj != null ? respHdrObj.toString().replace('\n', ' ') : "";
+
+                            String respBody = "";
+                            Object bodyObj = XposedHelpers.getObjectField(resp, "LLII");
+                            if (bodyObj != null) {
+                                Object ctObj = XposedHelpers.callMethod(bodyObj, "contentType");
+                                String ct = ctObj != null ? ctObj.toString().toLowerCase(Locale.ROOT) : "";
+                                boolean isBinary = ct.contains("image/") || ct.contains("video/") || ct.contains("audio/") || ct.contains("octet-stream");
+                                if (!isBinary) {
+                                    // Verified in classes15.dex: X.V4L.LJ(long) == Response.peekBody(long) (non-destructive)
+                                    Method peekMethod = resp.getClass().getDeclaredMethod("LJ", long.class);
+                                    peekMethod.setAccessible(true);
+                                    Object peeked = peekMethod.invoke(resp, 65536L);
+                                    if (peeked != null) {
+                                        byte[] b = (byte[]) XposedHelpers.callMethod(peeked, "bytes");
+                                        respBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
+                                    }
+                                }
+                            }
+                            emitHttp(srcTag, method, url, status, reqHeaders, reqBody, respHeaders, respBody);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                emit("java", "hook_ok", entry[0] + ".intercept", null);
+            } catch (Throwable ignored) {
+            }
         }
     }
 

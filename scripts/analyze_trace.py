@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Analyzer for TkpdCleanEnv v1.3 NDJSON traces (tkpd_trace.jsonl).
-Run directly on SSH or locally to inspect non-Frida Java <-> Native execution traces.
+Analyzer for TkpdCleanEnv v1.5 NDJSON traces (tkpd_trace.jsonl & tkpd_http.jsonl).
+Run directly on SSH or locally to inspect non-Frida Java/Native and in-process HTTP captures.
 
 Usage:
   python3 analyze_trace.py tkpd_trace.jsonl
-  python3 analyze_trace.py tkpd_trace.jsonl --event sec_factor_ttnet --limit 40
-  python3 analyze_trace.py tkpd_trace.jsonl --layer native
+  python3 analyze_trace.py tkpd_http.jsonl
+  python3 analyze_trace.py tkpd_http.jsonl --grep gql.tokopedia.com --limit 30
 """
 import argparse
 import collections
@@ -25,12 +25,12 @@ def fmt_ts(ms: int) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Analyze TkpdCleanEnv NDJSON trace logs")
-    ap.add_argument("trace_file", help="Path to tkpd_trace.jsonl")
-    ap.add_argument("--layer", choices=["java", "native"], help="Filter by layer")
-    ap.add_argument("--event", help="Substring filter on event name (ev)")
-    ap.add_argument("--grep", help="Case-insensitive substring filter on in/out payload")
-    ap.add_argument("--limit", type=int, default=60, help="Max timeline entries to print (default: 60)")
+    ap = argparse.ArgumentParser(description="Analyze TkpdCleanEnv NDJSON trace or HTTP logs")
+    ap.add_argument("trace_file", help="Path to tkpd_trace.jsonl or tkpd_http.jsonl")
+    ap.add_argument("--layer", choices=["java", "native"], help="Filter trace events by layer")
+    ap.add_argument("--event", help="Substring filter on event name (ev) or HTTP src")
+    ap.add_argument("--grep", help="Case-insensitive substring filter across URL/payload/headers")
+    ap.add_argument("--limit", type=int, default=60, help="Max entries to display (default: 60)")
     args = ap.parse_args()
 
     p = pathlib.Path(args.trace_file)
@@ -39,11 +39,12 @@ def main() -> int:
         return 1
 
     counts = collections.Counter()
+    http_hosts = collections.Counter()
     got_modules = []
-    sec_factors = []
     clean_hits = collections.Counter()
     filtered = []
     bad_lines = 0
+    is_http_log = False
 
     with p.open("r", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
@@ -56,6 +57,25 @@ def main() -> int:
                 bad_lines += 1
                 continue
 
+            if "url" in rec and "status" in rec:
+                is_http_log = True
+                src = rec.get("src", "http")
+                method = rec.get("method", "?")
+                url = rec.get("url", "")
+                status = rec.get("status", 0)
+                counts[("http", f"{src}:{status}")] += 1
+                host = url.split("://", 1)[-1].split("/", 1)[0]
+                http_hosts[host] += 1
+                if args.event and args.event.lower() not in src.lower():
+                    continue
+                if args.grep:
+                    g = args.grep.lower()
+                    blob = " ".join(str(rec.get(k, "")) for k in ("url", "req_h", "req_b", "resp_h", "resp_b")).lower()
+                    if g not in blob:
+                        continue
+                filtered.append(rec)
+                continue
+
             layer = rec.get("layer", "?")
             ev = rec.get("ev", "?")
             iv = rec.get("in", "")
@@ -64,8 +84,6 @@ def main() -> int:
 
             if ev == "got_patch":
                 got_modules.append((iv, ov))
-            elif ev in ("sec_factor_ms", "sec_factor_ttnet", "frame_sign_ms", "frame_sign_dmt"):
-                sec_factors.append(rec)
             elif ev in ("clean_hit", "prop_get_spoof", "prop_find_spoof", "open_hide", "fopen_hide", "stat_hide", "access_hide", "ioctl_vpn_hide", "popen_neutralize"):
                 clean_hits[(ev, iv)] += 1
 
@@ -79,12 +97,17 @@ def main() -> int:
                     continue
             filtered.append(rec)
 
-    print(f"=== TkpdCleanEnv Trace Summary: {p.name} ===")
-    print(f"Total events: {sum(counts.values())} | Parse errors: {bad_lines}\n")
+    print(f"=== TkpdCleanEnv Summary: {p.name} ===")
+    print(f"Total records: {sum(counts.values())} | Parse errors: {bad_lines}\n")
 
-    print("--- Event Counts ---")
+    print("--- Counts ---")
     for (layer, ev), cnt in counts.most_common():
-        print(f"  [{layer:6s}] {ev:24s} : {cnt}")
+        print(f"  [{layer:6s}] {ev:26s} : {cnt}")
+
+    if http_hosts:
+        print("\n--- Top HTTP Hosts ---")
+        for host, cnt in http_hosts.most_common(20):
+            print(f"  {cnt:4d}x {host}")
 
     if got_modules:
         print("\n--- Native GOT Patched Modules ---")
@@ -96,17 +119,20 @@ def main() -> int:
         for (ev, target), cnt in clean_hits.most_common(25):
             print(f"  {cnt:4d}x [{ev}] {target}")
 
-    print(f"\n--- Timeline ({min(len(filtered), args.limit)} / {len(filtered)} matching events) ---")
+    print(f"\n--- Timeline ({min(len(filtered), args.limit)} / {len(filtered)} matching entries) ---")
     for rec in filtered[: args.limit]:
         ts = fmt_ts(rec.get("ts", 0))
-        layer = rec.get("layer", "?")
-        ev = rec.get("ev", "?")
-        iv = rec.get("in", "")
-        ov = rec.get("out", "")
-        line = f"  {ts} [{layer:6s}:{ev}] {iv}"
-        if ov:
-            line += f" => {ov}"
-        print(line)
+        if "url" in rec and "status" in rec:
+            print(f"  {ts} [{rec.get('src')}] {rec.get('method')} {rec.get('status')} {rec.get('url')}")
+            if rec.get("req_b"):
+                print(f"      REQ_BODY : {rec['req_b'][:300]}")
+            if rec.get("resp_b"):
+                print(f"      RESP_BODY: {rec['resp_b'][:300]}")
+        else:
+            line = f"  {ts} [{rec.get('layer','?'):6s}:{rec.get('ev','?')}] {rec.get('in','')}"
+            if rec.get("out"):
+                line += f" => {rec['out']}"
+            print(line)
 
     return 0
 

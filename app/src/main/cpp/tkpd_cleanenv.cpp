@@ -47,7 +47,6 @@ static constexpr PropEntry kSpoofProps[] = {
     {"ro.boot.warranty_bit", "0"},
     {"ro.vendor.boot.warranty_bit", "0"},
     {"ro.is_ever_orange", "0"},
-    {"net.gprs.http-proxy", ""},
     {"ro.build.tags", "release-keys"},
     {"ro.build.type", "user"},
 };

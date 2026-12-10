@@ -2,6 +2,27 @@
 
 Semua perubahan penting pada modul **TkpdCleanEnv** (`id.tkpd.cleanenv`) dicatat di berkas ini.
 
+## [1.5] - 2026-12-10
+
+### Ditambahkan
+- **Sniffer HTTP Plaintext In-Process tanpa Reqable (`tkpd_http.jsonl` & `logcat -s TkpdHttp`):**
+  - Merekam method, endpoint URL penuh, request headers, request body, HTTP status code, response headers, dan response body plaintext langsung dari dalam proses `com.tokopedia.tkpd` tanpa perlu Reqable, VPN, HTTP proxy, ataupun CA cert.
+  - Mencakup kedua pipeline jaringan terverifikasi pada `Tokopedia_45.0.3.apk`:
+    1. **Retrofit2 / TTNet Cronet:** `com.bytedance.retrofit2.CallServerInterceptor.parseResponse` (`mOriginalRequest`, `X.M0j`, `TypedByteArray`, `X.V35`).
+    2. **OkHttp3 / Akamai:** `OkHttp3SecurityFactorInterceptor.intercept` dan `AkamaiBotInterceptor.intercept` (`okhttp3.Request`, `X.Uwa`, `X.V4L`, non-destructive `X.V4L.LJ(65536L)` = `Response.peekBody`).
+  - Memperbarui `scripts/analyze_trace.py` dan `scripts/toggle_trace.sh` untuk mendukung parsing dan pull `tkpd_http.jsonl` bersama `tkpd_trace.jsonl`.
+
+### Diperbaiki
+- **Kompatibilitas Reqable pada OkHttp3 ter-obfuscate R8 (`X.*`):**
+  - Menghapus seluruh hook pada `ConnectivityManager`, `LinkProperties`, `NetworkInfo`, `NetworkCapabilities`, `Settings.*` kunci proxy, dan `net.gprs.http-proxy` yang sebelumnya memutus routing Reqable karena kelas OkHttp3 di Tokopedia di-obfuscate R8 ke `X.*`.
+  - Memperketat hook `System.getProperty`/`getProperties` proxy menjadi *detector-only* (`isSecurityDetectorCaller()`), sehingga hanya memalsukan bagi detektor keamanan terverifikasi (`PIPO Probe`, `MetaSec`, `OECSec`, `Akamai`) tanpa pernah menyentuh transport jaringan.
+  - Tetap mempertahankan `NetworkInterface.getName()` (`tun*` -> `rmnet_data0`) dan hook native `ioctl`/`getifaddrs`/`/proc/net/*` pada 8 library keamanan (non-Cronet) sehingga `is_vpn=false` tetap terjaga.
+
+### Diubah
+- Menaikkan versi aplikasi menjadi `versionCode = 6`, `versionName = "1.5"`.
+
+---
+
 ## [1.4] - 2026-12-10
 
 ### Diubah

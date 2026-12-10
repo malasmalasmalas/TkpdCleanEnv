@@ -12,7 +12,7 @@ Modul ini dirancang agar perangkat tetap bisa dikontrol lewat **ADB / QtScrcpy**
 |---|---|
 | Nama Modul / Label Aplikasi | `System Audio Helper` |
 | Application ID | `id.tkpd.cleanenv` |
-| Versi Saat Ini | `1.4` (`versionCode = 5`) |
+| Versi Saat Ini | `1.5` (`versionCode = 6`) |
 | Entry Point Xposed | `id.tkpd.cleanenv.TkpdCleanHook` (`assets/xposed_init`) |
 | Native Library | `libcleanenv.so` (`arm64-v8a`, `armeabi-v7a`, page alignment 16 KB, uncompressed di APK) |
 | Target Scope Default | `com.tokopedia.tkpd` (`res/values/arrays.xml`) |
@@ -55,10 +55,9 @@ Mekanisme yang dipasang di lapisan Java:
 1. **Pemuatan & Penyegaran Native Otomatis**
    - Memuat `libcleanenv.so` langsung dari APK (`<module.apk>!/lib/<abi>/libcleanenv.so` atau fallback `lib/<arch>/libcleanenv.so`) karena `android:extractNativeLibs="false"` dan `useLegacyPackaging = false`.
    - Memanggil `nativeInitHooks()` saat inisialisasi, serta meng-hook hanya method non-`@CallerSensitive` `Runtime.loadLibrary0` dan `Runtime.load0` untuk memicu `nativeRefreshHooks()` **khusus saat library target keamanan/jaringan dimuat**. Method `@CallerSensitive` (`System.load`, `System.loadLibrary`) sengaja tidak di-hook agar `Reflection.getCallerClass()` tetap mempertahankan `PathClassLoader` aplikasi saat `JNI_OnLoad` (mencegah crash `FindClass` pada `libkeva.so`).
-2. **Developer Options, ADB, & Pengaturan Proxy (`Settings$Global`, `Settings$Secure`, `Settings$System`)**
+2. **Developer Options & ADB (`Settings$Global`, `Settings$Secure`, `Settings$System`)**
    - Meng-hook `getInt`, `getIntForUser`, `getString`, dan `getStringForUser`.
-   - Kunci `adb_enabled`, `development_settings_enabled`, `adb_wifi_enabled` dikembalikan `0` (int) atau `"0"` (String).
-   - Kunci proxy (`http_proxy`, `global_http_proxy_host`, `global_http_proxy_port`, `global_http_proxy_exclusion_list`, `global_proxy_pac_url`, `wifi_http_proxy_host`, `wifi_http_proxy_port`) dikembalikan `null`.
+   - Kunci `adb_enabled`, `development_settings_enabled`, `adb_wifi_enabled` dikembalikan `0` (int) atau `"0"` (String). Kunci `http_proxy` sengaja **tidak** di-hook agar engine jaringan Tokopedia (Cronet & R8-obfuscated OkHttp `X.*`) tetap meneruskan trafik ke Reqable.
 3. **SystemProperties & Build Tags**
    - Meng-hook `android.os.SystemProperties` (`get`, `getInt`, `getBoolean`) untuk 16 properti:
      - USB / ADB: `init.svc.adbd=stopped`, `sys.usb.state=mtp`, `sys.usb.config=mtp`, `persist.sys.usb.config=mtp`
@@ -69,12 +68,11 @@ Mekanisme yang dipasang di lapisan Java:
 4. **Debugger & Status Kabel USB**
    - Meng-hook `android.os.Debug.isDebuggerConnected()` dan `waitingForDebugger()` agar selalu `false`.
    - Meng-hook `android.content.Intent.getBooleanExtra(String, boolean)` khusus untuk sticky broadcast `android.hardware.usb.action.USB_STATE` dengan kunci `"connected"` agar mengembalikan `false`.
-5. **JVM Proxy Properties & Kompatibilitas Reqable (Caller-Aware)**
-   - Meng-hook `java.lang.System.getProperty` dan `getProperties` untuk 12 kunci proxy (`http.proxyHost`, `http.proxyPort`, `https.proxyHost`, `https.proxyPort`, `socksProxyHost`, `socksProxyPort`, `proxyHost`, `proxyPort`, `http.proxySet`, `https.proxySet`, `http.nonProxyHosts`, `https.nonProxyHosts`) secara **caller-aware** (`isNetworkTransportCaller()`).
-   - `ProxySelector.select()` sengaja **tidak** di-hook agar klien HTTP nyata tetap meneruskan trafik ke Reqable.
-6. **Penyembunyian VPN & Proxy Android Networking (Caller-Aware)**
-   - `ConnectivityManager.getDefaultProxy()` / `getNetworkInfo(17)`, `LinkProperties.getHttpProxy()`, `NetworkInfo.getType()`/`getTypeName()`, `NetworkCapabilities.hasTransport(4)`/`hasCapability(15)`/`getTransportTypes()`, dan `NetworkInterface` (`tun*`, `tap*`, `ppp*`, `wg*`, `ipsec*`) memeriksa stack pemanggil lewat `isNetworkTransportCaller()`.
-   - Pemanggil dari stack transport nyata (`com.ttnet.org.chromium.*`, `org.chromium.*`, `com.bytedance.ttnet.*`, `com.bytedance.frameworks.baselib.network.*`, `okhttp3.*`, `java.net.*`, `android.webkit.*`) menerima proxy/VPN asli sehingga Reqable menangkap seluruh trafik Tokopedia seperti aplikasi lain; sementara pemanggil detektor (`LX/Ygi;` PIPO Probe, `ms.bd.o.*`, `cs.bd.o.*`, `com.tts.mobsec.*`, `com.bytedance.pipo.*`) tetap menerima nilai bersih (`is_proxy=false`, `is_vpn=false`).
+5. **JVM Proxy Properties & Kompatibilitas Reqable (Detector-Only)**
+   - Meng-hook `java.lang.System.getProperty` dan `getProperties` untuk 12 kunci proxy (`http.proxyHost`, `http.proxyPort`, dst.) **hanya bila stack pemanggil berasal dari detektor keamanan terverifikasi** (`isSecurityDetectorCaller()`: `ms.bd.o.*`, `cs.bd.o.*`, `com.tts.mobsec.*`, `com.ss.android.ugc.aweme.pipo.probe.*`, `com.bytedance.pipo.*`, `com.cyberfend.*`, `com.tokopedia.akamai_bot_lib.*`, `X.Ygi`, `X.U8X`, `X.U7K`, `X.M7F`).
+   - `ConnectivityManager`, `LinkProperties`, `NetworkInfo`, `NetworkCapabilities`, `ProxySelector`, dan `Settings.*(http_proxy)` **tidak di-hook** karena OkHttp3 di Tokopedia di-obfuscate R8 ke `X.*` dan bergantung pada API tersebut untuk merutekan trafik ke Reqable.
+6. **Penyembunyian VPN Tanpa Memutus Reqable**
+   - `NetworkInterface.getName()` / `getDisplayName()` mengubah interface `tun*`, `tap*`, `ppp*`, `wg*`, `ipsec*` menjadi `"rmnet_data0"` (untuk `LX/Ygi;` PIPO Probe `is_vpn`), `isVirtual()` -> `false`, dan `getByName()` -> `null` khusus untuk detektor, sementara routing kernel `tun0` Reqable tetap berjalan penuh.
 7. **PackageManager Filtering**
    - Meng-hook `ApplicationPackageManager.getPackageInfo` dan `getApplicationInfo` untuk melempar `PackageManager.NameNotFoundException`.
    - Meng-hook `getInstalledPackages`, `getInstalledPackagesAsUser`, `getInstalledApplications`, dan `getInstalledApplicationsAsUser` untuk menghapus entri paket berikut dari daftar hasil:
@@ -118,10 +116,13 @@ Alih-alih memasang inline hook yang menimpa instruksi fungsi pada segmen `.text`
 Diimplementasikan di [`TkpdTracer.java`](app/src/main/java/id/tkpd/cleanenv/TkpdTracer.java) dan [`tkpd_cleanenv.cpp`](app/src/main/cpp/tkpd_cleanenv.cpp). Mulai `v1.4`, mode trace **langsung aktif otomatis tanpa perlu membuat file pemicu**.
 
 - **Lokasi output otomatis (dipilih urutan pertama yang bisa ditulis oleh proses aplikasi):**
-  1. `/data/local/tmp/tkpd_trace.jsonl` (langsung terpakai bila sudah pre-created `chmod 0666` atau SELinux permissive)
-  2. `/sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.jsonl` (bisa langsung ditarik via `adb pull` tanpa root)
-  3. `/data/user/0/com.tokopedia.tkpd/cache/tkpd_trace.jsonl` (selalu bisa ditulis sejak cold-start paling awal)
-- **Live monitor & rotasi:** otomatis rotate pada 25 MB (`.jsonl.1`), dicerminkan live ke `logcat -s TkpdTrace` (baris pertama `[java:trace_init]` mencetak lokasi file aktif), dan nama file `tkpd_trace` disembunyikan dari cek file aplikasi target.
+  1. `/data/local/tmp/tkpd_trace.jsonl` & `tkpd_http.jsonl` (langsung terpakai bila sudah pre-created `chmod 0666` atau SELinux permissive)
+  2. `/sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.jsonl` & `tkpd_http.jsonl` (bisa langsung ditarik via `adb pull` tanpa root)
+  3. `/data/user/0/com.tokopedia.tkpd/cache/tkpd_trace.jsonl` & `tkpd_http.jsonl` (selalu bisa ditulis sejak cold-start paling awal)
+- **Live monitor & rotasi:** otomatis rotate pada 25 MB (`.jsonl.1`), dicerminkan live ke `logcat -s TkpdTrace` (Java/Native) dan `logcat -s TkpdHttp` (HTTP plaintext), dan nama file `tkpd_trace` / `tkpd_http` disembunyikan dari cek file aplikasi target.
+- **Sniffer HTTP In-Process Tanpa Reqable (`tkpd_http.jsonl` / `logcat -s TkpdHttp`):**
+  - Merekam langsung method, endpoint URL penuh, request headers, request body, HTTP status code, response headers, dan response body plaintext (maks 4 KB per body, aset media statis `.png`/`.jpg`/`.webp`/`.mp4` dilewati) langsung di dalam proses tanpa memerlukan Reqable, VPN, proxy, ataupun CA cert.
+  - Menangkap kedua pipeline jaringan Tokopedia `v45.0.3`: **Retrofit2 / TTNet Cronet** (`CallServerInterceptor.parseResponse`) dan **OkHttp3 / Akamai** (`OkHttp3SecurityFactorInterceptor.intercept` & `AkamaiBotInterceptor.intercept`, memanfaatkan non-destructive `Response.peekBody` pada `X.V4L.LJ(long)` dan `X.Uwa` byte array).
 - **Mematikan trace (opsional):** buat file kosong `tkpd_trace.disable` di salah satu direktori di atas (atau jalankan `./scripts/toggle_trace.sh disable`).
 - **Target yang direkam di lapisan Java (terverifikasi dari `Tokopedia_45.0.3.apk`):**
   - `ms.bd.o.k.a` (MetaSec native dispatcher; opcode dekripsi string `0x01000001` dilewati kecuali file `tkpd_trace.verbose` dibuat)
@@ -146,8 +147,8 @@ Tersedia di [`scripts/ksu_props_and_hide.sh`](scripts/ksu_props_and_hide.sh).
 
 ## Cara Pemasangan
 
-1. Unduh file `TkpdCleanEnv-v1.4.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
-2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.4.apk` atau pasang langsung dari perangkat).
+1. Unduh file `TkpdCleanEnv-v1.5.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
+2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.5.apk` atau pasang langsung dari perangkat).
 3. Buka **Vector / LSPosed Manager** -> menu **Modules** -> aktifkan **System Audio Helper** (`id.tkpd.cleanenv`).
 4. Pastikan scope modul **hanya mencentang `com.tokopedia.tkpd`**.
 5. *(Direkomendasikan pada KernelSU Next + SUSFS)*:
@@ -180,16 +181,16 @@ gradle assembleRelease --no-daemon
 # 3. Align & sign APK dengan keystore milik sendiri
 zipalign -f -p 4 \
   app/build/outputs/apk/release/app-release-unsigned.apk \
-  TkpdCleanEnv-v1.4-aligned.apk
+  TkpdCleanEnv-v1.5-aligned.apk
 
 apksigner sign \
   --ks /path/to/your-release.jks \
   --ks-key-alias your-alias \
-  --out TkpdCleanEnv-v1.4.apk \
-  TkpdCleanEnv-v1.4-aligned.apk
+  --out TkpdCleanEnv-v1.5.apk \
+  TkpdCleanEnv-v1.5-aligned.apk
 
 # 4. Verifikasi signature v2/v3
-apksigner verify --verbose TkpdCleanEnv-v1.4.apk
+apksigner verify --verbose TkpdCleanEnv-v1.5.apk
 ```
 
 ---
@@ -199,7 +200,7 @@ apksigner verify --verbose TkpdCleanEnv-v1.4.apk
 - **Raw syscall (`svc #0`):** Hook PLT/GOT di userspace hanya mencegat pemanggilan melalui tabel impor `libc`/`libdl` dan `dlsym`. Jika library native membaca `/proc/self/maps` atau `/proc/self/mounts` menggunakan instruksi `svc #0` langsung, penyembunyian harus didukung oleh kernel **SUSFS** dan `umount` KernelSU.
 - **Permukaan deteksi ART & GOT:** Setiap method Java yang di-hook oleh Vector/LSPlant mengalami perubahan `ArtMethod`, dan slot GOT yang dipatch menunjuk ke alamat `libcleanenv.so`. Jika perangkat sudah memakai kernel SUSFS penuh dan hanya membutuhkan proteksi Java minimal, konfigurasi dapat disederhanakan sesuai hasil uji di perangkat masing-masing.
 - **Cakupan modul:** Modul ini tidak menonaktifkan SSL pinning dan tidak memodifikasi protokol/signing request aplikasi.
-- **Status verifikasi build:** Source `v1.4` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.4.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
+- **Status verifikasi build:** Source `v1.5` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.5.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
 
 ---
 
