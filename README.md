@@ -12,7 +12,7 @@ Modul ini dirancang agar perangkat tetap bisa dikontrol lewat **ADB / QtScrcpy**
 |---|---|
 | Nama Modul / Label Aplikasi | `System Audio Helper` |
 | Application ID | `id.tkpd.cleanenv` |
-| Versi Saat Ini | `1.6` (`versionCode = 7`) |
+| Versi Saat Ini | `1.7` (`versionCode = 8`) |
 | Entry Point Xposed | `id.tkpd.cleanenv.TkpdCleanHook` (`assets/xposed_init`) |
 | Native Library | `libcleanenv.so` (`arm64-v8a`, `armeabi-v7a`, page alignment 16 KB, uncompressed di APK) |
 | Target Scope Default | `com.tokopedia.tkpd` (`res/values/arrays.xml`) |
@@ -147,8 +147,8 @@ Tersedia di [`scripts/ksu_props_and_hide.sh`](scripts/ksu_props_and_hide.sh).
 
 ## Cara Pemasangan
 
-1. Unduh file `TkpdCleanEnv-v1.6.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
-2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.6.apk` atau pasang langsung dari perangkat).
+1. Unduh file `TkpdCleanEnv-v1.7.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
+2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.7.apk` atau pasang langsung dari perangkat).
 3. Buka **Vector / LSPosed Manager** -> menu **Modules** -> aktifkan **System Audio Helper** (`id.tkpd.cleanenv`).
 4. Pastikan scope modul **hanya mencentang `com.tokopedia.tkpd`**.
 5. *(Direkomendasikan pada KernelSU Next + SUSFS)*:
@@ -181,16 +181,16 @@ gradle assembleRelease --no-daemon
 # 3. Align & sign APK dengan keystore milik sendiri
 zipalign -f -p 4 \
   app/build/outputs/apk/release/app-release-unsigned.apk \
-  TkpdCleanEnv-v1.6-aligned.apk
+  TkpdCleanEnv-v1.7-aligned.apk
 
 apksigner sign \
   --ks /path/to/your-release.jks \
   --ks-key-alias your-alias \
-  --out TkpdCleanEnv-v1.6.apk \
-  TkpdCleanEnv-v1.6-aligned.apk
+  --out TkpdCleanEnv-v1.7.apk \
+  TkpdCleanEnv-v1.7-aligned.apk
 
 # 4. Verifikasi signature v2/v3
-apksigner verify --verbose TkpdCleanEnv-v1.6.apk
+apksigner verify --verbose TkpdCleanEnv-v1.7.apk
 ```
 
 ---
@@ -200,7 +200,7 @@ apksigner verify --verbose TkpdCleanEnv-v1.6.apk
 - **Raw syscall (`svc #0`):** Hook PLT/GOT di userspace hanya mencegat pemanggilan melalui tabel impor `libc`/`libdl` dan `dlsym`. Jika library native membaca `/proc/self/maps` atau `/proc/self/mounts` menggunakan instruksi `svc #0` langsung, penyembunyian harus didukung oleh kernel **SUSFS** dan `umount` KernelSU.
 - **Permukaan deteksi ART & GOT:** Setiap method Java yang di-hook oleh Vector/LSPlant mengalami perubahan `ArtMethod`, dan slot GOT yang dipatch menunjuk ke alamat `libcleanenv.so`. Jika perangkat sudah memakai kernel SUSFS penuh dan hanya membutuhkan proteksi Java minimal, konfigurasi dapat disederhanakan sesuai hasil uji di perangkat masing-masing.
 - **Cakupan modul:** Modul ini tidak menonaktifkan SSL pinning dan tidak memodifikasi protokol/signing request aplikasi.
-- **Status verifikasi build:** Source `v1.6` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.6.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
+- **Status verifikasi build:** Source `v1.7` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.7.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
 
 ---
 

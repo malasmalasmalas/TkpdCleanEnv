@@ -3,15 +3,29 @@ package id.tkpd.cleanenv;
 import android.os.Process;
 import android.util.Base64;
 import android.util.Log;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -29,6 +43,7 @@ final class TkpdTracer {
     private static final String HTTP_LOG_TAG = "TkpdHttp";
     private static final long MAX_LOG_BYTES = 250L * 1024L * 1024L;
     private static final long MAX_PEEK_BYTES = 16L * 1024L * 1024L;
+    private static final int MAX_STREAM_BUFFER_BYTES = 2 * 1024 * 1024;
     private static final int CMD_STR_DECRYPT = 16777217; // 0x01000001 XOR string decryptor
 
     private static final String[] TRACE_DIRS = new String[]{
@@ -150,8 +165,8 @@ final class TkpdTracer {
                 }
             }
             Log.i(LOG_TAG, "[" + layer + ":" + event + "] "
-                    + (detail != null ? truncate(detail, 180) : "")
-                    + (result != null ? " -> " + truncate(result, 180) : ""));
+                    + (detail != null ? singleLine(truncate(detail, 180)) : "")
+                    + (result != null ? " -> " + singleLine(truncate(result, 180)) : ""));
         } catch (Throwable ignored) {
         } finally {
             IN_TRACE.set(Boolean.FALSE);
@@ -265,7 +280,15 @@ final class TkpdTracer {
                 XposedBridge.hookAllMethods(cls, "ttEncrypt", new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        String in = "buf=" + (param.args.length >= 1 ? summarize(param.args[0]) : "")
+                        String bufStr;
+                        if (param.args.length >= 2 && param.args[0] instanceof byte[] && param.args[1] instanceof Integer) {
+                            byte[] raw = (byte[]) param.args[0];
+                            int reqLen = (Integer) param.args[1];
+                            bufStr = bytesToSafeText(raw, 0, reqLen);
+                        } else {
+                            bufStr = param.args.length >= 1 ? summarize(param.args[0]) : "";
+                        }
+                        String in = "buf=" + bufStr
                                 + " len=" + (param.args.length >= 2 ? param.args[1] : "");
                         emit("java", "tt_encrypt", in, summarize(param.getResult()));
                     }
@@ -370,24 +393,140 @@ final class TkpdTracer {
                 || path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".svg")
                 || path.endsWith(".mp4") || path.endsWith(".m4a") || path.endsWith(".mp3")
                 || path.endsWith(".ttf") || path.endsWith(".otf") || path.endsWith(".woff")
-                || path.endsWith(".woff2") || path.endsWith(".ico") || path.endsWith(".zip");
+                || path.endsWith(".woff2") || path.endsWith(".ico") || path.endsWith(".zip")
+                || path.endsWith("_zstd") || path.endsWith(".zstd") || path.endsWith(".zst")
+                || path.endsWith(".so") || path.endsWith(".apk");
     }
 
-    private static String bytesToSafeText(byte[] data, int off, int len) {
+    private static boolean isBinaryMime(String mime) {
+        if (mime == null || mime.isEmpty()) return false;
+        String low = mime.toLowerCase(Locale.ROOT);
+        return low.contains("image/") || low.contains("video/") || low.contains("audio/")
+                || low.contains("font/") || low.contains("application/zip")
+                || low.contains("application/zstd") || low.contains("application/x-zstd");
+    }
+
+    private static byte[] tryGunzip(byte[] data, int off, int len) {
+        if (len < 10 || (data[off] & 0xff) != 0x1f || (data[off + 1] & 0xff) != 0x8b) {
+            return null;
+        }
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(data, off, len))) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(len * 4, 65536));
+            byte[] tmp = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = gis.read(tmp)) != -1) {
+                if (total + n > MAX_PEEK_BYTES) {
+                    int allowed = (int) (MAX_PEEK_BYTES - total);
+                    if (allowed > 0) baos.write(tmp, 0, allowed);
+                    break;
+                }
+                baos.write(tmp, 0, n);
+                total += n;
+            }
+            return baos.size() > 0 ? baos.toByteArray() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] tryInflateZlib(byte[] data, int off, int len) {
+        if (len < 6) return null;
+        int b0 = data[off] & 0xff;
+        int b1 = data[off + 1] & 0xff;
+        if (b0 != 0x78 || (b1 != 0x01 && b1 != 0x5e && b1 != 0x9c && b1 != 0xda)) {
+            return null;
+        }
+        if ((((b0 << 8) | b1) % 31) != 0) return null;
+        try (InflaterInputStream iis = new InflaterInputStream(new ByteArrayInputStream(data, off, len))) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(len * 4, 65536));
+            byte[] tmp = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = iis.read(tmp)) != -1) {
+                if (total + n > MAX_PEEK_BYTES) {
+                    int allowed = (int) (MAX_PEEK_BYTES - total);
+                    if (allowed > 0) baos.write(tmp, 0, allowed);
+                    break;
+                }
+                baos.write(tmp, 0, n);
+                total += n;
+            }
+            return baos.size() > 0 ? baos.toByteArray() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String decodeStrictUtf8(byte[] data, int off, int len) {
+        try {
+            CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT);
+            CharBuffer cb = dec.decode(ByteBuffer.wrap(data, off, len));
+            int n = cb.length();
+            for (int i = 0; i < n; i++) {
+                char c = cb.charAt(i);
+                if ((c < 0x20 && c != '\n' && c != '\r' && c != '\t')
+                        || c == 0x7f
+                        || (c >= 0x80 && c <= 0x9f)
+                        || c == '\ufffd') {
+                    return null;
+                }
+            }
+            return cb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String detectBinaryTag(byte[] data, int off, int len) {
+        if (len >= 6 && data[off] == 't' && data[off + 1] == 'c' && (data[off + 2] & 0xff) < 0x20) {
+            return "ttenc:";
+        }
+        if (len >= 4
+                && (data[off] & 0xff) == 0x28
+                && (data[off + 1] & 0xff) == 0xb5
+                && (data[off + 2] & 0xff) == 0x2f
+                && (data[off + 3] & 0xff) == 0xfd) {
+            return "zstd:";
+        }
+        return "";
+    }
+
+    static String bytesToSafeText(byte[] data, int off, int len) {
         if (data == null || len <= 0 || off < 0 || off >= data.length) return "";
         int actual = Math.min(len, data.length - off);
-        int sample = Math.min(actual, 256);
-        int printable = 0;
-        for (int i = 0; i < sample; i++) {
-            int b = data[off + i] & 0xff;
-            if ((b >= 0x20 && b <= 0x7e) || b == '\n' || b == '\r' || b == '\t' || b >= 0x80) {
-                printable++;
+
+        String wrapTag = "";
+        byte[] work = data;
+        int workOff = off;
+        int workLen = actual;
+
+        byte[] inflated = tryGunzip(data, off, actual);
+        if (inflated != null) {
+            work = inflated;
+            workOff = 0;
+            workLen = inflated.length;
+            wrapTag = "gzip:";
+        } else {
+            inflated = tryInflateZlib(data, off, actual);
+            if (inflated != null) {
+                work = inflated;
+                workOff = 0;
+                workLen = inflated.length;
+                wrapTag = "zlib:";
             }
         }
-        if (sample > 0 && printable * 10 >= sample * 8) {
-            return new String(data, off, actual, StandardCharsets.UTF_8);
+
+        String utf8 = decodeStrictUtf8(work, workOff, workLen);
+        if (utf8 != null) {
+            return utf8;
         }
-        return "b64[" + actual + "]:" + Base64.encodeToString(data, off, actual, Base64.NO_WRAP);
+
+        String binTag = detectBinaryTag(work, workOff, workLen);
+        return wrapTag + binTag + "b64[" + workLen + "]:"
+                + Base64.encodeToString(work, workOff, workLen, Base64.NO_WRAP);
     }
 
     private static String extractOkHttpReqBody(Object reqBody) {
@@ -477,12 +616,31 @@ final class TkpdTracer {
                     }
                 }
             }
-            Log.i(HTTP_LOG_TAG, "[" + src + "] " + method + " " + status + " " + truncate(url, 220)
-                    + (reqBody != null && !reqBody.isEmpty() ? " req=" + truncate(reqBody, 160) : "")
-                    + (respBody != null && !respBody.isEmpty() ? " resp=" + truncate(respBody, 220) : ""));
+            Log.i(HTTP_LOG_TAG, "[" + src + "] " + method + " " + status + " " + singleLine(truncate(url, 220))
+                    + (reqBody != null && !reqBody.isEmpty() ? " req=" + singleLine(truncate(reqBody, 160)) : "")
+                    + (respBody != null && !respBody.isEmpty() ? " resp=" + singleLine(truncate(respBody, 220)) : ""));
         } catch (Throwable ignored) {
         } finally {
             IN_TRACE.set(Boolean.FALSE);
+        }
+    }
+
+    private static byte[] readTypedByteArrayBytes(Object tba) {
+        if (tba == null) return null;
+        try {
+            Object compType = XposedHelpers.callMethod(tba, "bodyCompressType");
+            if (compType instanceof String && !((String) compType).isEmpty()) {
+                byte[] orig = (byte[]) XposedHelpers.callMethod(tba, "getOriginBody");
+                if (orig != null && orig.length > 0) {
+                    return orig;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return (byte[]) XposedHelpers.callMethod(tba, "getBytes");
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -491,13 +649,122 @@ final class TkpdTracer {
      * 1) ByteDance Retrofit2/TTNet Cronet (CallServerInterceptor.parseResponse)
      * 2) Tokopedia OkHttp3 (OkHttp3SecurityFactorInterceptor & AkamaiBotInterceptor)
      */
-    private static void hookHttpTraffic(ClassLoader cl) {
+    private static void hookHttpTraffic(final ClassLoader cl) {
         // 1. Retrofit2 / TTNet Cronet pipeline (oec16, pay.tokopediax.com, mssdk, gql via TTNet)
         try {
             Class<?> csi = XposedHelpers.findClassIfExists("com.bytedance.retrofit2.CallServerInterceptor", cl);
             final Class<?> typedByteArrCls = XposedHelpers.findClassIfExists("com.bytedance.retrofit2.mime.TypedByteArray", cl);
+            final Class<?> typedInputCls = XposedHelpers.findClassIfExists("com.bytedance.retrofit2.mime.TypedInput", cl);
+            Constructor<?> tbaCtorTmp = null;
+            if (typedByteArrCls != null) {
+                try {
+                    tbaCtorTmp = typedByteArrCls.getConstructor(String.class, byte[].class, String[].class);
+                    tbaCtorTmp.setAccessible(true);
+                } catch (Throwable ignored) {
+                }
+            }
+            final Constructor<?> tbaCtor = tbaCtorTmp;
             if (csi != null) {
                 XposedBridge.hookAllMethods(csi, "parseResponse", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!sEnabled || tbaCtor == null || param.args.length < 1 || param.args[0] == null) {
+                            return;
+                        }
+                        try {
+                            Object rawResp = param.args[0];
+                            int status = XposedHelpers.getIntField(rawResp, "LIZIZ");
+                            if (status == 204 || status == 304) return;
+
+                            String url = "";
+                            Object rawUrl = XposedHelpers.getObjectField(rawResp, "LIZ");
+                            if (rawUrl != null) url = String.valueOf(rawUrl);
+                            if (url.isEmpty() || "null".equals(url)) {
+                                try {
+                                    Object req = XposedHelpers.getObjectField(param.thisObject, "mOriginalRequest");
+                                    if (req != null) url = String.valueOf(XposedHelpers.callMethod(req, "getUrl"));
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            if (isStaticMediaUrl(url)) return;
+
+                            Field bodyField = rawResp.getClass().getDeclaredField("LJ");
+                            bodyField.setAccessible(true);
+                            Object rawBody = bodyField.get(rawResp);
+                            if (rawBody == null) return;
+                            if (typedByteArrCls != null && typedByteArrCls.isInstance(rawBody)) return;
+
+                            String mime = "";
+                            try {
+                                Object m = XposedHelpers.callMethod(rawBody, "mimeType");
+                                if (m != null) mime = String.valueOf(m);
+                            } catch (Throwable ignored) {
+                            }
+                            if (isBinaryMime(mime)) return;
+
+                            long origLen = -1L;
+                            try {
+                                Object l = XposedHelpers.callMethod(rawBody, "length");
+                                if (l instanceof Number) origLen = ((Number) l).longValue();
+                            } catch (Throwable ignored) {
+                            }
+                            if (origLen > MAX_STREAM_BUFFER_BYTES) return;
+
+                            Object inObj = XposedHelpers.callMethod(rawBody, "in");
+                            if (!(inObj instanceof InputStream)) return;
+                            final InputStream origIn = (InputStream) inObj;
+
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream(
+                                    origLen > 0 ? (int) Math.min(origLen, 65536L) : 4096);
+                            byte[] buf = new byte[8192];
+                            int total = 0;
+                            boolean hitCap = false;
+                            int n;
+                            while ((n = origIn.read(buf)) != -1) {
+                                baos.write(buf, 0, n);
+                                total += n;
+                                if (total > MAX_STREAM_BUFFER_BYTES) {
+                                    hitCap = true;
+                                    break;
+                                }
+                            }
+                            final byte[] captured = baos.toByteArray();
+                            final String safeMime = (mime != null && !mime.isEmpty()) ? mime : "application/octet-stream";
+
+                            if (!hitCap) {
+                                try {
+                                    origIn.close();
+                                } catch (Throwable ignored) {
+                                }
+                                Object replayable = tbaCtor.newInstance(safeMime, captured, new String[0]);
+                                bodyField.set(rawResp, replayable);
+                                param.setObjectExtra("tkpd_resp_bytes", captured);
+                            } else if (typedInputCls != null) {
+                                final long fLen = origLen;
+                                final AtomicBoolean used = new AtomicBoolean(false);
+                                Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{typedInputCls}, new InvocationHandler() {
+                                    @Override
+                                    public Object invoke(Object p, Method m, Object[] args) {
+                                        String mn = m.getName();
+                                        if ("in".equals(mn)) {
+                                            if (used.compareAndSet(false, true)) {
+                                                return new SequenceInputStream(new ByteArrayInputStream(captured), origIn);
+                                            }
+                                            return new ByteArrayInputStream(new byte[0]);
+                                        }
+                                        if ("mimeType".equals(mn)) return safeMime;
+                                        if ("length".equals(mn)) return fLen;
+                                        if ("toString".equals(mn)) return "ReplayTypedInput[mime=" + safeMime + "]";
+                                        return null;
+                                    }
+                                });
+                                bodyField.set(rawResp, proxy);
+                                param.setObjectExtra("tkpd_resp_stream_cap", captured.length);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
@@ -519,7 +786,7 @@ final class TkpdTracer {
                                 Object typedOut = XposedHelpers.callMethod(req, "getBody");
                                 if (typedOut != null) {
                                     if (typedByteArrCls != null && typedByteArrCls.isInstance(typedOut)) {
-                                        byte[] b = (byte[]) XposedHelpers.callMethod(typedOut, "getBytes");
+                                        byte[] b = readTypedByteArrayBytes(typedOut);
                                         reqBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
                                     } else {
                                         Object lenObj = XposedHelpers.callMethod(typedOut, "length");
@@ -539,6 +806,13 @@ final class TkpdTracer {
                             int status = 0;
                             String respHeaders = "";
                             String respBody = "";
+                            Object capturedObj = param.getObjectExtra("tkpd_resp_bytes");
+                            if (capturedObj instanceof byte[]) {
+                                byte[] b = (byte[]) capturedObj;
+                                respBody = bytesToSafeText(b, 0, b.length);
+                            } else if (param.getObjectExtra("tkpd_resp_stream_cap") != null) {
+                                respBody = "<stream >" + MAX_STREAM_BUFFER_BYTES + "B skipped>";
+                            }
                             if (rawResp != null) {
                                 Object rawUrl = XposedHelpers.getObjectField(rawResp, "LIZ");
                                 if ((url == null || url.isEmpty() || "null".equals(url)) && rawUrl != null) {
@@ -546,16 +820,27 @@ final class TkpdTracer {
                                 }
                                 status = XposedHelpers.getIntField(rawResp, "LIZIZ");
                                 respHeaders = extractRetrofitHeaders(XposedHelpers.getObjectField(rawResp, "LIZLLL"));
-                                Object rawBody = XposedHelpers.getObjectField(rawResp, "LJ");
-                                if (rawBody != null && typedByteArrCls != null && typedByteArrCls.isInstance(rawBody)) {
-                                    byte[] b = (byte[]) XposedHelpers.callMethod(rawBody, "getBytes");
-                                    respBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
+                                if (respBody.isEmpty()) {
+                                    Object rawBody = XposedHelpers.getObjectField(rawResp, "LJ");
+                                    if (rawBody != null && typedByteArrCls != null && typedByteArrCls.isInstance(rawBody)) {
+                                        byte[] b = (byte[]) XposedHelpers.callMethod(rawBody, "getBytes");
+                                        respBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
+                                    }
                                 }
                             }
                             if (respBody.isEmpty() && ssResp != null) {
                                 Object parsed = XposedHelpers.getObjectField(ssResp, "LIZIZ");
                                 if (parsed != null) {
-                                    respBody = String.valueOf(parsed);
+                                    if (typedByteArrCls != null && typedByteArrCls.isInstance(parsed)) {
+                                        byte[] b = (byte[]) XposedHelpers.callMethod(parsed, "getBytes");
+                                        respBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
+                                    } else if (typedInputCls != null && typedInputCls.isInstance(parsed)) {
+                                        Object m = XposedHelpers.callMethod(parsed, "mimeType");
+                                        Object l = XposedHelpers.callMethod(parsed, "length");
+                                        respBody = "<TypedInput mime=" + m + " len=" + l + ">";
+                                    } else {
+                                        respBody = String.valueOf(parsed);
+                                    }
                                 } else {
                                     Object errBody = XposedHelpers.getObjectField(ssResp, "LIZJ");
                                     if (errBody != null && typedByteArrCls != null && typedByteArrCls.isInstance(errBody)) {
@@ -611,8 +896,7 @@ final class TkpdTracer {
                             if (bodyObj != null) {
                                 Object ctObj = XposedHelpers.callMethod(bodyObj, "contentType");
                                 String ct = ctObj != null ? ctObj.toString().toLowerCase(Locale.ROOT) : "";
-                                boolean isBinary = ct.contains("image/") || ct.contains("video/") || ct.contains("audio/") || ct.contains("octet-stream");
-                                if (!isBinary) {
+                                if (!isBinaryMime(ct)) {
                                     // Verified in classes15.dex: X.V4L.LJ(long) == Response.peekBody(long) (non-destructive)
                                     Method peekMethod = resp.getClass().getDeclaredMethod("LJ", long.class);
                                     peekMethod.setAccessible(true);
@@ -700,6 +984,22 @@ final class TkpdTracer {
         if (s == null) return "";
         if (s.length() <= max) return s;
         return s.substring(0, max) + "...";
+    }
+
+    private static String singleLine(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\t') {
+                sb.append(' ');
+            } else if (c < 0x20 || c == 0x7f) {
+                sb.append('?');
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static String esc(String s) {

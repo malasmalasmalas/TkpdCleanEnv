@@ -1,19 +1,146 @@
 #!/usr/bin/env python3
 """
-Analyzer for TkpdCleanEnv v1.5 NDJSON traces (tkpd_trace.jsonl & tkpd_http.jsonl).
+Analyzer for TkpdCleanEnv v1.7 NDJSON traces (tkpd_trace.jsonl & tkpd_http.jsonl).
 Run directly on SSH or locally to inspect non-Frida Java/Native and in-process HTTP captures.
 
 Usage:
   python3 analyze_trace.py tkpd_trace.jsonl
   python3 analyze_trace.py tkpd_http.jsonl
   python3 analyze_trace.py tkpd_http.jsonl --grep gql.tokopedia.com --limit 30
+  python3 analyze_trace.py tkpd_http.jsonl --decode-bin --full
 """
 import argparse
+import base64
 import collections
 import datetime
+import gzip
 import json
 import pathlib
+import re
 import sys
+
+
+B64_TAG_RE = re.compile(r"^(?:(gzip|zlib|ttenc|zstd):)*b64\[(\d+)\]:([A-Za-z0-9+/=]+)$")
+
+
+def decode_protobuf_preview(raw: bytes, max_fields: int = 24) -> str:
+    """Lightweight wire-format protobuf inspector (no .proto schema needed)."""
+    i = 0
+    n = len(raw)
+    out = []
+    while i < n and len(out) < max_fields:
+        # Read varint tag
+        tag = 0
+        shift = 0
+        while i < n:
+            b = raw[i]; i += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift > 63:
+                return ""
+        field_no = tag >> 3
+        wire = tag & 0x7
+        if field_no <= 0 or field_no > 100000:
+            return ""
+        if wire == 0:  # varint
+            val = 0
+            shift = 0
+            while i < n:
+                b = raw[i]; i += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return ""
+            out.append(f"f{field_no}={val}")
+        elif wire == 1:  # 64-bit
+            if i + 8 > n:
+                return ""
+            val = int.from_bytes(raw[i : i + 8], "little")
+            i += 8
+            out.append(f"f{field_no}=0x{val:x}")
+        elif wire == 2:  # length-delimited
+            ln = 0
+            shift = 0
+            while i < n:
+                b = raw[i]; i += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 35:
+                    return ""
+            if ln < 0 or i + ln > n:
+                return ""
+            chunk = raw[i : i + ln]
+            i += ln
+            try:
+                txt = chunk.decode("utf-8")
+                if txt and all((32 <= ord(c) <= 126) or c in "\t\n\r" or ord(c) >= 160 for c in txt):
+                    out.append(f"f{field_no}={txt!r}")
+                else:
+                    sub = decode_protobuf_preview(chunk, max_fields=8) if len(chunk) >= 2 else ""
+                    out.append(f"f{field_no}={{{sub}}}" if sub else f"f{field_no}=<{len(chunk)}B>")
+            except UnicodeDecodeError:
+                sub = decode_protobuf_preview(chunk, max_fields=8) if len(chunk) >= 2 else ""
+                out.append(f"f{field_no}={{{sub}}}" if sub else f"f{field_no}=<{len(chunk)}B>")
+        elif wire == 5:  # 32-bit
+            if i + 4 > n:
+                return ""
+            val = int.from_bytes(raw[i : i + 4], "little")
+            i += 4
+            out.append(f"f{field_no}=0x{val:x}")
+        else:
+            return ""
+    if i != n and len(out) < max_fields:
+        return ""
+    return ", ".join(out)
+
+
+def decode_body_if_requested(val: str) -> str:
+    if not val:
+        return val
+    m = B64_TAG_RE.match(val)
+    raw = None
+    prefix = ""
+    if m:
+        prefix = val[: val.index("b64[")]
+        try:
+            raw = base64.b64decode(m.group(3), validate=True)
+        except Exception:
+            return val
+    elif len(val) >= 12 and len(val) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/]+=*", val):
+        try:
+            raw = base64.b64decode(val, validate=True)
+            prefix = "raw_b64:"
+        except Exception:
+            return val
+    else:
+        return val
+
+    if raw is None:
+        return val
+    if len(raw) >= 10 and raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+            prefix += "gunzip:"
+        except Exception:
+            pass
+    try:
+        txt = raw.decode("utf-8")
+        if all((32 <= ord(c) <= 126) or c in "\t\n\r" or ord(c) >= 160 for c in txt):
+            return f"[{prefix}utf8:{len(raw)}B] {txt}"
+    except UnicodeDecodeError:
+        pass
+    if len(raw) >= 6 and raw[:2] == b"tc" and raw[2] < 0x20:
+        return f"[{prefix}ttEncrypt:{len(raw)}B - plaintext ada di tkpd_trace.jsonl ev=tt_encrypt] {val}"
+    pb = decode_protobuf_preview(raw)
+    if pb:
+        return f"[{prefix}protobuf:{len(raw)}B] {{{pb}}}"
+    return val
 
 
 def fmt_ts(ms: int) -> str:
@@ -32,6 +159,7 @@ def main() -> int:
     ap.add_argument("--grep", help="Case-insensitive substring filter across URL/payload/headers")
     ap.add_argument("--limit", type=int, default=60, help="Max entries to display (default: 60; 0 = unlimited)")
     ap.add_argument("--full", action="store_true", help="Print full untruncated headers and bodies")
+    ap.add_argument("--decode-bin", action="store_true", help="Attempt gzip/UTF-8/protobuf wire decoding on b64[...] payloads")
     args = ap.parse_args()
 
     p = pathlib.Path(args.trace_file)
@@ -129,11 +257,13 @@ def main() -> int:
             if args.full and rec.get("req_h"):
                 print(f"      REQ_HDRS : {rec['req_h']}")
             if rec.get("req_b"):
-                print(f"      REQ_BODY : {rec['req_b'] if args.full else rec['req_b'][:300]}")
+                rb = decode_body_if_requested(rec["req_b"]) if args.decode_bin else rec["req_b"]
+                print(f"      REQ_BODY : {rb if args.full else rb[:300]}")
             if args.full and rec.get("resp_h"):
                 print(f"      RESP_HDRS: {rec['resp_h']}")
             if rec.get("resp_b"):
-                print(f"      RESP_BODY: {rec['resp_b'] if args.full else rec['resp_b'][:300]}")
+                rs = decode_body_if_requested(rec["resp_b"]) if args.decode_bin else rec["resp_b"]
+                print(f"      RESP_BODY: {rs if args.full else rs[:300]}")
         else:
             line = f"  {ts} [{rec.get('layer','?'):6s}:{rec.get('ev','?')}] {rec.get('in','')}"
             if rec.get("out"):

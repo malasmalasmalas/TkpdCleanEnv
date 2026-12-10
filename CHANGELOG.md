@@ -2,6 +2,24 @@
 
 Semua perubahan penting pada modul **TkpdCleanEnv** (`id.tkpd.cleanenv`) dicatat di berkas ini.
 
+## [1.7] - 2026-12-10
+
+### Diperbaiki
+- **Payload biner/terkompresi yang terbaca sebagai simbol acak (`???` / karakter rusak) di `TkpdHttp` & `tkpd_http.jsonl`:**
+  - Memperbaiki bug pada `TkpdTracer.bytesToSafeText()` yang sebelumnya menghitung semua byte `>= 0x80` sebagai karakter printable (sehingga ~88% data biner acak lolos ambang 80% dan di-decode sebagai UTF-8 rusak, sekaligus menyelipkan byte kontrol `\r`/`\n`/`\b` yang merusak baris logcat).
+  - Mengganti validasi teks menjadi **strict UTF-8** (`CharsetDecoder` dengan `CodingErrorAction.REPORT`) serta penolakan karakter kontrol non-whitespace (`< 0x20` selain `\t\r\n`, `0x7F`, `0x80..0x9F`, `U+FFFD`).
+  - Menambahkan auto-dekompresi **GZIP** (`1f 8b`) dan **ZLIB/Deflate** (`78 01/5e/9c/da`) untuk body request/response sehingga payload JSON terkompresi (seperti `app_log`) langsung terbaca plaintext, sementara request `TypedByteArray` terkompresi TTNet (`gzip`/`br`/`zstd`) memanggil `AbsTypedOutput.getOriginBody()` lebih dulu.
+  - Payload yang memang biner/terenkripsi (`ttEncrypt` `tc...`, `zstd`, MetaSec `/ri/report`, protobuf `bytesync`) kini diformat bersih dengan tag tipe (`ttenc:b64[len]:...`, `zstd:b64[len]:...`, `gzip:b64[len]:...`, atau `b64[len]:...`) serta baris `Log.i` disanitasi menjadi satu baris bersih (`singleLine`).
+- **Response `X.VLX@<hash>` pada endpoint streaming Retrofit2 (`Call<TypedInput>`):**
+  - Menambahkan `beforeHookedMethod` pada `CallServerInterceptor.parseResponse(X.M0j, X.VMi)` untuk mem-buffer `rawResp.LJ` (`X.VLX` yang mengimplementasikan `TypedInput`, terverifikasi di `classes15.dex`) hingga 2 MB ke `TypedByteArray` yang replayable (`in()` membuat `ByteArrayInputStream` baru tiap dipanggil), sehingga response JSON dari endpoint seperti `impression/write`, `bytebench`, dan `ri/report` kini terekam utuh tanpa mengganggu aplikasi.
+  - Untuk stream chunked di atas 2 MB, stream asli dibungkus lossless dengan `SequenceInputStream` lewat dynamic `Proxy` `TypedInput`; URL aset biner `_zstd`/`.zstd`/`.zst`/`.so`/`.apk` ditambahkan ke filter `isStaticMediaUrl()`.
+
+### Ditambahkan
+- Opsi `--decode-bin` pada `scripts/analyze_trace.py` untuk mengurai otomatis payload `b64[...]` / `gzip:b64[...]` / Base64 mentah ke UTF-8, deteksi `ttEncrypt`, atau preview wire-format protobuf tanpa file `.proto`.
+- Menaikkan versi aplikasi menjadi `versionCode = 8`, `versionName = "1.7"`.
+
+---
+
 ## [1.6] - 2026-12-10
 
 ### Diubah
