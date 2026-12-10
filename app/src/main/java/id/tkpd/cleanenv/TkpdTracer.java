@@ -1,6 +1,7 @@
 package id.tkpd.cleanenv;
 
 import android.os.Process;
+import android.util.Base64;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -26,9 +27,8 @@ import de.robv.android.xposed.XposedHelpers;
 final class TkpdTracer {
     private static final String LOG_TAG = "TkpdTrace";
     private static final String HTTP_LOG_TAG = "TkpdHttp";
-    private static final long MAX_LOG_BYTES = 25L * 1024L * 1024L;
-    private static final int MAX_VAL_CHARS = 384;
-    private static final int MAX_HTTP_BODY_CHARS = 4096;
+    private static final long MAX_LOG_BYTES = 250L * 1024L * 1024L;
+    private static final long MAX_PEEK_BYTES = 16L * 1024L * 1024L;
     private static final int CMD_STR_DECRYPT = 16777217; // 0x01000001 XOR string decryptor
 
     private static final String[] TRACE_DIRS = new String[]{
@@ -125,10 +125,10 @@ final class TkpdTracer {
                 sb.append(",\"layer\":\"").append(esc(layer)).append("\"");
                 sb.append(",\"ev\":\"").append(esc(event)).append("\"");
                 if (detail != null) {
-                    sb.append(",\"in\":\"").append(esc(truncate(detail, MAX_VAL_CHARS))).append("\"");
+                    sb.append(",\"in\":\"").append(esc(detail)).append("\"");
                 }
                 if (result != null) {
-                    sb.append(",\"out\":\"").append(esc(truncate(result, MAX_VAL_CHARS))).append("\"");
+                    sb.append(",\"out\":\"").append(esc(result)).append("\"");
                 }
                 sb.append("}\n");
                 String line = sb.toString();
@@ -385,17 +385,9 @@ final class TkpdTracer {
             }
         }
         if (sample > 0 && printable * 10 >= sample * 8) {
-            int take = Math.min(actual, MAX_HTTP_BODY_CHARS);
-            String text = new String(data, off, take, StandardCharsets.UTF_8);
-            return actual > take ? text + "...(" + actual + "B)" : text;
+            return new String(data, off, actual, StandardCharsets.UTF_8);
         }
-        int hxLen = Math.min(actual, 64);
-        StringBuilder hx = new StringBuilder("bin[").append(actual).append("]:");
-        for (int i = 0; i < hxLen; i++) {
-            hx.append(String.format("%02x", data[off + i] & 0xff));
-        }
-        if (actual > hxLen) hx.append("...");
-        return hx.toString();
+        return "b64[" + actual + "]:" + Base64.encodeToString(data, off, actual, Base64.NO_WRAP);
     }
 
     private static String extractOkHttpReqBody(Object reqBody) {
@@ -422,24 +414,19 @@ final class TkpdTracer {
         if (!(headersObj instanceof List)) return "";
         List<?> list = (List<?>) headersObj;
         StringBuilder sb = new StringBuilder();
-        int count = 0;
         for (Object item : list) {
             if (item == null) continue;
-            if (count++ > 30) {
-                sb.append("...");
-                break;
-            }
             if (sb.length() > 0) sb.append(" | ");
             try {
                 Object k = XposedHelpers.getObjectField(item, "LIZ");
                 Object v = XposedHelpers.getObjectField(item, "LIZIZ");
                 if (k != null) {
-                    sb.append(k).append(": ").append(truncate(String.valueOf(v), 256));
+                    sb.append(k).append(": ").append(String.valueOf(v));
                     continue;
                 }
             } catch (Throwable ignored) {
             }
-            sb.append(truncate(String.valueOf(item), 256));
+            sb.append(String.valueOf(item));
         }
         return sb.toString();
     }
@@ -452,24 +439,24 @@ final class TkpdTracer {
         IN_TRACE.set(Boolean.TRUE);
         try {
             if (sHttpLogPath != null) {
-                StringBuilder sb = new StringBuilder(512);
+                StringBuilder sb = new StringBuilder(1024);
                 sb.append("{\"ts\":").append(System.currentTimeMillis());
                 sb.append(",\"pid\":").append(Process.myPid());
                 sb.append(",\"src\":\"").append(esc(src)).append("\"");
                 sb.append(",\"method\":\"").append(esc(method)).append("\"");
-                sb.append(",\"url\":\"").append(esc(truncate(url, 1024))).append("\"");
+                sb.append(",\"url\":\"").append(esc(url)).append("\"");
                 sb.append(",\"status\":").append(status);
                 if (reqHeaders != null && !reqHeaders.isEmpty()) {
-                    sb.append(",\"req_h\":\"").append(esc(truncate(reqHeaders, 2048))).append("\"");
+                    sb.append(",\"req_h\":\"").append(esc(reqHeaders)).append("\"");
                 }
                 if (reqBody != null && !reqBody.isEmpty()) {
-                    sb.append(",\"req_b\":\"").append(esc(truncate(reqBody, MAX_HTTP_BODY_CHARS))).append("\"");
+                    sb.append(",\"req_b\":\"").append(esc(reqBody)).append("\"");
                 }
                 if (respHeaders != null && !respHeaders.isEmpty()) {
-                    sb.append(",\"resp_h\":\"").append(esc(truncate(respHeaders, 2048))).append("\"");
+                    sb.append(",\"resp_h\":\"").append(esc(respHeaders)).append("\"");
                 }
                 if (respBody != null && !respBody.isEmpty()) {
-                    sb.append(",\"resp_b\":\"").append(esc(truncate(respBody, MAX_HTTP_BODY_CHARS))).append("\"");
+                    sb.append(",\"resp_b\":\"").append(esc(respBody)).append("\"");
                 }
                 sb.append("}\n");
                 String line = sb.toString();
@@ -537,8 +524,8 @@ final class TkpdTracer {
                                     } else {
                                         Object lenObj = XposedHelpers.callMethod(typedOut, "length");
                                         long len = (lenObj instanceof Number) ? ((Number) lenObj).longValue() : -1L;
-                                        if (len > 0 && len <= 32768L) {
-                                            ByteArrayOutputStream baos = new ByteArrayOutputStream((int) len);
+                                        if (len > 0 && len <= MAX_PEEK_BYTES) {
+                                            ByteArrayOutputStream baos = new ByteArrayOutputStream((int) Math.min(len, 65536L));
                                             XposedHelpers.callMethod(typedOut, "writeTo", baos);
                                             byte[] b = baos.toByteArray();
                                             reqBody = bytesToSafeText(b, 0, b.length);
@@ -568,7 +555,7 @@ final class TkpdTracer {
                             if (respBody.isEmpty() && ssResp != null) {
                                 Object parsed = XposedHelpers.getObjectField(ssResp, "LIZIZ");
                                 if (parsed != null) {
-                                    respBody = truncate(String.valueOf(parsed), MAX_HTTP_BODY_CHARS);
+                                    respBody = String.valueOf(parsed);
                                 } else {
                                     Object errBody = XposedHelpers.getObjectField(ssResp, "LIZJ");
                                     if (errBody != null && typedByteArrCls != null && typedByteArrCls.isInstance(errBody)) {
@@ -629,7 +616,7 @@ final class TkpdTracer {
                                     // Verified in classes15.dex: X.V4L.LJ(long) == Response.peekBody(long) (non-destructive)
                                     Method peekMethod = resp.getClass().getDeclaredMethod("LJ", long.class);
                                     peekMethod.setAccessible(true);
-                                    Object peeked = peekMethod.invoke(resp, 65536L);
+                                    Object peeked = peekMethod.invoke(resp, MAX_PEEK_BYTES);
                                     if (peeked != null) {
                                         byte[] b = (byte[]) XposedHelpers.callMethod(peeked, "bytes");
                                         respBody = bytesToSafeText(b, 0, b != null ? b.length : 0);
@@ -685,37 +672,28 @@ final class TkpdTracer {
 
     static String summarize(Object o) {
         if (o == null) return "null";
-        if (o instanceof String) return truncate((String) o, 240);
+        if (o instanceof String) return (String) o;
         if (o instanceof byte[]) {
             byte[] b = (byte[]) o;
-            int n = Math.min(b.length, 24);
-            StringBuilder hx = new StringBuilder("bytes[").append(b.length).append("]:");
-            for (int i = 0; i < n; i++) {
-                hx.append(String.format("%02x", b[i] & 0xff));
-            }
-            if (b.length > n) hx.append("...");
-            return hx.toString();
+            return bytesToSafeText(b, 0, b.length);
         }
         if (o instanceof String[]) {
             String[] arr = (String[]) o;
-            return "String[" + arr.length + "]" + truncate(Arrays.toString(arr), 240);
+            return "String[" + arr.length + "]" + Arrays.toString(arr);
         }
         if (o instanceof Map) {
             Map<?, ?> m = (Map<?, ?>) o;
             StringBuilder sb = new StringBuilder("{");
-            int count = 0;
+            boolean first = true;
             for (Map.Entry<?, ?> e : m.entrySet()) {
-                if (count++ > 12) {
-                    sb.append("...");
-                    break;
-                }
-                if (count > 1) sb.append(",");
-                sb.append(e.getKey()).append("=").append(truncate(String.valueOf(e.getValue()), 64));
+                if (!first) sb.append(", ");
+                sb.append(e.getKey()).append("=").append(String.valueOf(e.getValue()));
+                first = false;
             }
             sb.append("}");
             return sb.toString();
         }
-        return truncate(String.valueOf(o), 240);
+        return String.valueOf(o);
     }
 
     private static String truncate(String s, int max) {

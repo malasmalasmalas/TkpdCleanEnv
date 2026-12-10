@@ -30,7 +30,8 @@ def main() -> int:
     ap.add_argument("--layer", choices=["java", "native"], help="Filter trace events by layer")
     ap.add_argument("--event", help="Substring filter on event name (ev) or HTTP src")
     ap.add_argument("--grep", help="Case-insensitive substring filter across URL/payload/headers")
-    ap.add_argument("--limit", type=int, default=60, help="Max entries to display (default: 60)")
+    ap.add_argument("--limit", type=int, default=60, help="Max entries to display (default: 60; 0 = unlimited)")
+    ap.add_argument("--full", action="store_true", help="Print full untruncated headers and bodies")
     args = ap.parse_args()
 
     p = pathlib.Path(args.trace_file)
@@ -119,15 +120,20 @@ def main() -> int:
         for (ev, target), cnt in clean_hits.most_common(25):
             print(f"  {cnt:4d}x [{ev}] {target}")
 
-    print(f"\n--- Timeline ({min(len(filtered), args.limit)} / {len(filtered)} matching entries) ---")
-    for rec in filtered[: args.limit]:
+    shown = filtered if args.limit <= 0 else filtered[: args.limit]
+    print(f"\n--- Timeline ({len(shown)} / {len(filtered)} matching entries) ---")
+    for rec in shown:
         ts = fmt_ts(rec.get("ts", 0))
         if "url" in rec and "status" in rec:
             print(f"  {ts} [{rec.get('src')}] {rec.get('method')} {rec.get('status')} {rec.get('url')}")
+            if args.full and rec.get("req_h"):
+                print(f"      REQ_HDRS : {rec['req_h']}")
             if rec.get("req_b"):
-                print(f"      REQ_BODY : {rec['req_b'][:300]}")
+                print(f"      REQ_BODY : {rec['req_b'] if args.full else rec['req_b'][:300]}")
+            if args.full and rec.get("resp_h"):
+                print(f"      RESP_HDRS: {rec['resp_h']}")
             if rec.get("resp_b"):
-                print(f"      RESP_BODY: {rec['resp_b'][:300]}")
+                print(f"      RESP_BODY: {rec['resp_b'] if args.full else rec['resp_b'][:300]}")
         else:
             line = f"  {ts} [{rec.get('layer','?'):6s}:{rec.get('ev','?')}] {rec.get('in','')}"
             if rec.get("out"):

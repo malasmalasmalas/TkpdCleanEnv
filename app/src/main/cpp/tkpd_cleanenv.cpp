@@ -280,11 +280,11 @@ static std::unordered_map<int, ProcKind> g_fd_map;
 static std::unordered_map<FILE*, ProcKind> g_file_map;
 static std::unordered_set<uintptr_t> g_patched_bases;
 
-static std::string json_escape(const char* s, size_t max_len = 240) {
+static std::string json_escape(const char* s) {
     if (!s) return "";
     std::string out;
     out.reserve(64);
-    for (size_t i = 0; s[i] && i < max_len; ++i) {
+    for (size_t i = 0; s[i]; ++i) {
         unsigned char c = static_cast<unsigned char>(s[i]);
         if (c == '\\') out += "\\\\";
         else if (c == '"') out += "\\\"";
@@ -313,16 +313,16 @@ static void trace_emit(const char* ev, const char* in_val, const char* out_val =
     line += ",\"tid\":";
     line += std::to_string(static_cast<int>(gettid()));
     line += ",\"layer\":\"native\",\"ev\":\"";
-    line += json_escape(ev, 48);
+    line += json_escape(ev);
     line += "\"";
     if (in_val) {
         line += ",\"in\":\"";
-        line += json_escape(in_val, 240);
+        line += json_escape(in_val);
         line += "\"";
     }
     if (out_val) {
         line += ",\"out\":\"";
-        line += json_escape(out_val, 180);
+        line += json_escape(out_val);
         line += "\"";
     }
     line += "}\n";
@@ -330,7 +330,7 @@ static void trace_emit(const char* ev, const char* in_val, const char* out_val =
     std::lock_guard<std::mutex> lk(g_trace_mu);
     if (g_trace_path.empty()) return;
     struct stat st{};
-    if (stat(g_trace_path.c_str(), &st) == 0 && st.st_size >= 25 * 1024 * 1024) {
+    if (stat(g_trace_path.c_str(), &st) == 0 && st.st_size >= 250LL * 1024LL * 1024LL) {
         std::string bak = g_trace_path + ".1";
         rename(g_trace_path.c_str(), bak.c_str());
     }

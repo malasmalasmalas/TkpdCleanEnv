@@ -2,6 +2,19 @@
 
 Semua perubahan penting pada modul **TkpdCleanEnv** (`id.tkpd.cleanenv`) dicatat di berkas ini.
 
+## [1.6] - 2026-12-10
+
+### Diubah
+- **Rekaman JSONL tanpa batas pemotongan (untruncated):**
+  - Menghapus seluruh batas pemotongan karakter pada `url`, `req_h`, `req_b`, `resp_h`, `resp_b` (`tkpd_http.jsonl`) serta `in`/`out` Java & Native (`tkpd_trace.jsonl`) di `TkpdTracer.java` dan `tkpd_cleanenv.cpp`.
+  - Menghapus batas jumlah entri pada `extractRetrofitHeaders` dan `summarize(Map)`/`String[]`.
+  - Mengubah penyimpanan payload biner/terenkripsi (`byte[]` / body non-teks) dari preview hex 24/64 byte menjadi Base64 penuh (`b64[len]:...`) agar lossless.
+  - Menaikkan batas `peekBody` / `TypedOutput` ke 16 MB dan batas rotasi berkas log dari 25 MB menjadi 250 MB.
+  - Menambahkan opsi `--full` dan `--limit 0` (unlimited) pada `scripts/analyze_trace.py`.
+  - Menaikkan versi aplikasi menjadi `versionCode = 7`, `versionName = "1.6"`.
+
+---
+
 ## [1.5] - 2026-12-10
 
 ### Ditambahkan
