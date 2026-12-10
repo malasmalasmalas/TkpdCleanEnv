@@ -95,7 +95,7 @@ static bool is_hidden_path(const char* path) {
     if (contains_icase(path, "fs_srv")) return true;
     if (contains_icase(path, "re.frida.server")) return true;
     if (contains_icase(path, "frida-server") || contains_icase(path, "frida-agent") || contains_icase(path, "frida-gadget")) return true;
-    if (contains_icase(path, "cleanenv") || contains_icase(path, "liblspd") || contains_icase(path, "lsplant")) return true;
+    if (contains_icase(path, "cleanenv") || contains_icase(path, "tkpd_trace") || contains_icase(path, "liblspd") || contains_icase(path, "lsplant")) return true;
     if (contains_icase(path, "kernelsu") || contains_icase(path, "ksunext") || contains_icase(path, "apatch") || contains_icase(path, "reqable")) return true;
     static const char* const kExactPaths[] = {
         "/sbin/su",

@@ -2,6 +2,18 @@
 
 Semua perubahan penting pada modul **TkpdCleanEnv** (`id.tkpd.cleanenv`) dicatat di berkas ini.
 
+## [1.4] - 2026-12-10
+
+### Diubah
+- **Tracer Java + Native langsung aktif otomatis (zero setup):**
+  - Menghapus kewajiban membuat file `tkpd_trace.enable`. Tracer langsung berjalan otomatis saat modul aktif dan memilih lokasi output pertama yang bisa ditulis: `/data/local/tmp/tkpd_trace.jsonl` -> `/sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.jsonl` -> `/data/user/0/com.tokopedia.tkpd/cache/tkpd_trace.jsonl` (plus cermin live di `logcat -s TkpdTrace`).
+  - Mematikan trace kini cukup membuat file `tkpd_trace.disable` (opt-out) di salah satu direktori tersebut atau menjalankan `scripts/toggle_trace.sh disable`.
+  - Menghapus hook langsung pada `ms.bd.o.n2$a.onCallToAddSecurityFactor` (sudah dicakup penuh oleh `AbsCronetDependAdapter.onCallToAddSecurityFactor` + `ms.bd.o.k.a`) sehingga `Throwable` internal MetaSec tidak terkena frame hook Vector saat mode auto-on.
+  - Menambahkan `tkpd_trace` ke filter `is_hidden_path()` di `tkpd_cleanenv.cpp` dan `File.exists()` di `TkpdCleanHook.java` agar berkas log trace tidak terbaca oleh aplikasi target.
+  - Menaikkan versi aplikasi menjadi `versionCode = 5`, `versionName = "1.4"`.
+
+---
+
 ## [1.3] - 2026-12-10
 
 ### Diperbaiki

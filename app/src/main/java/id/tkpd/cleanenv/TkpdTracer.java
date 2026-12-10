@@ -12,11 +12,12 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 
 /**
- * Opt-in non-Frida Java <-> Native tracer for com.tokopedia.tkpd v45.0.3 (arm64-v8a / armeabi-v7a).
- * Dormant by default (zero hooks on ms.bd.o / cs.bd.o / crypto classes) until trigger file exists:
- *   - /sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.enable
- *   - /data/user/0/com.tokopedia.tkpd/files/tkpd_trace.enable
- * Writes compact NDJSON to sibling tkpd_trace.jsonl (rotates at 25 MB) and mirrors to logcat tag TkpdTrace.
+ * Auto-on non-Frida Java <-> Native tracer for com.tokopedia.tkpd v45.0.3 (arm64-v8a / armeabi-v7a).
+ * Enabled automatically without setup; tries writable output paths in order:
+ *   1. /data/local/tmp/tkpd_trace.jsonl (works directly if pre-created 0666 or SELinux permissive)
+ *   2. /sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.jsonl (adb pull without root)
+ *   3. /data/user/0/com.tokopedia.tkpd/cache/tkpd_trace.jsonl (always writable from cold-start)
+ * To disable tracing cleanly, create `tkpd_trace.disable` in any of those 3 directories.
  */
 final class TkpdTracer {
     private static final String LOG_TAG = "TkpdTrace";
@@ -24,9 +25,10 @@ final class TkpdTracer {
     private static final int MAX_VAL_CHARS = 384;
     private static final int CMD_STR_DECRYPT = 16777217; // 0x01000001 XOR string decryptor
 
-    private static final String[] TRIGGER_DIRS = new String[]{
+    private static final String[] TRACE_DIRS = new String[]{
+            "/data/local/tmp",
             "/sdcard/Android/data/com.tokopedia.tkpd/files",
-            "/data/user/0/com.tokopedia.tkpd/files"
+            "/data/user/0/com.tokopedia.tkpd/cache"
     };
 
     private static volatile boolean sEnabled;
@@ -39,22 +41,46 @@ final class TkpdTracer {
     }
 
     static boolean init() {
-        for (String dirPath : TRIGGER_DIRS) {
+        // Explicit opt-out if user creates tkpd_trace.disable in any trace dir
+        for (String dirPath : TRACE_DIRS) {
             try {
-                File trigger = new File(dirPath, "tkpd_trace.enable");
-                if (trigger.exists()) {
-                    sLogPath = new File(dirPath, "tkpd_trace.jsonl").getAbsolutePath();
-                    sVerbose = trigger.length() > 0 && readShortText(trigger).contains("verbose");
-                    sEnabled = true;
-                    emit("java", "trace_init", "pid=" + Process.myPid() + " verbose=" + sVerbose + " log=" + sLogPath, null);
-                    return true;
+                if (new File(dirPath, "tkpd_trace.disable").exists()) {
+                    sEnabled = false;
+                    sLogPath = null;
+                    return false;
+                }
+                if (new File(dirPath, "tkpd_trace.verbose").exists()) {
+                    sVerbose = true;
                 }
             } catch (Throwable ignored) {
             }
         }
-        sEnabled = false;
+
+        // Auto-select first writable output path (/data/local/tmp first, then external files, then app cache)
+        for (String dirPath : TRACE_DIRS) {
+            try {
+                File dir = new File(dirPath);
+                if (!dir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    dir.mkdirs();
+                }
+                File out = new File(dir, "tkpd_trace.jsonl");
+                try (FileOutputStream fos = new FileOutputStream(out, true)) {
+                    fos.flush();
+                }
+                sLogPath = out.getAbsolutePath();
+                sEnabled = true;
+                emit("java", "trace_init", "pid=" + Process.myPid() + " verbose=" + sVerbose + " log=" + sLogPath, null);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // Even if filesystem paths are temporarily unavailable, still allow logcat TkpdTrace
         sLogPath = null;
-        return false;
+        sEnabled = true;
+        Log.i(LOG_TAG, "[java:trace_init] pid=" + Process.myPid() + " log=logcat-only");
+        return true;
     }
 
     static boolean isEnabled() {
@@ -65,22 +91,8 @@ final class TkpdTracer {
         return sLogPath;
     }
 
-    private static String readShortText(File f) {
-        try {
-            byte[] buf = new byte[(int) Math.min(f.length(), 128L)];
-            try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
-                int n = fis.read(buf);
-                if (n > 0) {
-                    return new String(buf, 0, n, StandardCharsets.UTF_8);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return "";
-    }
-
     static void emit(String layer, String event, String detail, String result) {
-        if (!sEnabled || sLogPath == null) {
+        if (!sEnabled) {
             return;
         }
         if (Boolean.TRUE.equals(IN_TRACE.get())) {
@@ -88,34 +100,36 @@ final class TkpdTracer {
         }
         IN_TRACE.set(Boolean.TRUE);
         try {
-            StringBuilder sb = new StringBuilder(256);
-            sb.append("{\"ts\":").append(System.currentTimeMillis());
-            sb.append(",\"pid\":").append(Process.myPid());
-            sb.append(",\"tid\":").append(Process.myTid());
-            sb.append(",\"layer\":\"").append(esc(layer)).append("\"");
-            sb.append(",\"ev\":\"").append(esc(event)).append("\"");
-            if (detail != null) {
-                sb.append(",\"in\":\"").append(esc(truncate(detail, MAX_VAL_CHARS))).append("\"");
-            }
-            if (result != null) {
-                sb.append(",\"out\":\"").append(esc(truncate(result, MAX_VAL_CHARS))).append("\"");
-            }
-            sb.append("}\n");
-            String line = sb.toString();
-
-            synchronized (WRITE_LOCK) {
-                File out = new File(sLogPath);
-                if (out.exists() && out.length() >= MAX_LOG_BYTES) {
-                    File backup = new File(sLogPath + ".1");
-                    if (backup.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        backup.delete();
-                    }
-                    //noinspection ResultOfMethodCallIgnored
-                    out.renameTo(backup);
+            if (sLogPath != null) {
+                StringBuilder sb = new StringBuilder(256);
+                sb.append("{\"ts\":").append(System.currentTimeMillis());
+                sb.append(",\"pid\":").append(Process.myPid());
+                sb.append(",\"tid\":").append(Process.myTid());
+                sb.append(",\"layer\":\"").append(esc(layer)).append("\"");
+                sb.append(",\"ev\":\"").append(esc(event)).append("\"");
+                if (detail != null) {
+                    sb.append(",\"in\":\"").append(esc(truncate(detail, MAX_VAL_CHARS))).append("\"");
                 }
-                try (FileOutputStream fos = new FileOutputStream(out, true)) {
-                    fos.write(line.getBytes(StandardCharsets.UTF_8));
+                if (result != null) {
+                    sb.append(",\"out\":\"").append(esc(truncate(result, MAX_VAL_CHARS))).append("\"");
+                }
+                sb.append("}\n");
+                String line = sb.toString();
+
+                synchronized (WRITE_LOCK) {
+                    File out = new File(sLogPath);
+                    if (out.exists() && out.length() >= MAX_LOG_BYTES) {
+                        File backup = new File(sLogPath + ".1");
+                        if (backup.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            backup.delete();
+                        }
+                        //noinspection ResultOfMethodCallIgnored
+                        out.renameTo(backup);
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(out, true)) {
+                        fos.write(line.getBytes(StandardCharsets.UTF_8));
+                    }
                 }
             }
             Log.i(LOG_TAG, "[" + layer + ":" + event + "] "
@@ -186,25 +200,21 @@ final class TkpdTracer {
     }
 
     private static void hookSecurityFactorAndFrameSign(ClassLoader cl) {
-        String[] secFactorClasses = new String[]{
-                "ms.bd.o.n2$a",
-                "com.bytedance.ttnet.cronet.AbsCronetDependAdapter"
-        };
-        for (String name : secFactorClasses) {
-            try {
-                Class<?> cls = XposedHelpers.findClassIfExists(name, cl);
-                if (cls == null) continue;
-                final String tag = name.endsWith("n2$a") ? "sec_factor_ms" : "sec_factor_ttnet";
+        // Hook AbsCronetDependAdapter instead of ms.bd.o.n2$a directly so MetaSec's periodic
+        // `new Throwable()` inside n2$a never sees Vector hook frames at stackTrace[1..3].
+        try {
+            Class<?> cls = XposedHelpers.findClassIfExists("com.bytedance.ttnet.cronet.AbsCronetDependAdapter", cl);
+            if (cls != null) {
                 XposedBridge.hookAllMethods(cls, "onCallToAddSecurityFactor", new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         String url = param.args.length >= 1 ? String.valueOf(param.args[0]) : "";
-                        emit("java", tag, "url=" + url, summarize(param.getResult()));
+                        emit("java", "sec_factor_ttnet", "url=" + url, summarize(param.getResult()));
                     }
                 });
-                emit("java", "hook_ok", name + ".onCallToAddSecurityFactor", null);
-            } catch (Throwable ignored) {
+                emit("java", "hook_ok", "AbsCronetDependAdapter.onCallToAddSecurityFactor", null);
             }
+        } catch (Throwable ignored) {
         }
 
         String[] frameSignClasses = new String[]{
@@ -333,7 +343,6 @@ final class TkpdTracer {
         }
     }
 
-    // Strip tracer/Vector hook frames from MetaSec o1 / OECSec a1 stacktrace string telemetry while trace mode is active.
     private static void hookStackTraceSanitizers(ClassLoader cl) {
         XC_MethodHook cleanTrace = new XC_MethodHook() {
             @Override

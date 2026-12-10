@@ -817,6 +817,7 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                                 || p.startsWith("/data/adb")
                                 || p.contains("cacerts_bak")
                                 || p.contains("fs_srv")
+                                || p.contains("tkpd_trace")
                                 || p.contains("reqable")
                                 || p.contains("ksunext")
                                 || p.contains("kernelsu")

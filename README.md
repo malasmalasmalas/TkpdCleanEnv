@@ -12,7 +12,7 @@ Modul ini dirancang agar perangkat tetap bisa dikontrol lewat **ADB / QtScrcpy**
 |---|---|
 | Nama Modul / Label Aplikasi | `System Audio Helper` |
 | Application ID | `id.tkpd.cleanenv` |
-| Versi Saat Ini | `1.3` (`versionCode = 4`) |
+| Versi Saat Ini | `1.4` (`versionCode = 5`) |
 | Entry Point Xposed | `id.tkpd.cleanenv.TkpdCleanHook` (`assets/xposed_init`) |
 | Native Library | `libcleanenv.so` (`arm64-v8a`, `armeabi-v7a`, page alignment 16 KB, uncompressed di APK) |
 | Target Scope Default | `com.tokopedia.tkpd` (`res/values/arrays.xml`) |
@@ -113,19 +113,23 @@ Alih-alih memasang inline hook yang menimpa instruksi fungsi pada segmen `.text`
 
 ---
 
-### 3. Mode Sniff / Trace Java + Native Non-Frida (Opt-In)
+### 3. Mode Sniff / Trace Java + Native Non-Frida (Auto-On)
 
-Diimplementasikan di [`TkpdTracer.java`](app/src/main/java/id/tkpd/cleanenv/TkpdTracer.java) dan [`tkpd_cleanenv.cpp`](app/src/main/cpp/tkpd_cleanenv.cpp). Secara default **nonaktif total** (nol hook pada `ms.bd.o.*`/`cs.bd.o.*` dan nol overhead I/O) agar mode bersih tetap maksimal.
+Diimplementasikan di [`TkpdTracer.java`](app/src/main/java/id/tkpd/cleanenv/TkpdTracer.java) dan [`tkpd_cleanenv.cpp`](app/src/main/cpp/tkpd_cleanenv.cpp). Mulai `v1.4`, mode trace **langsung aktif otomatis tanpa perlu membuat file pemicu**.
 
-- **Aktivasi (tanpa root):** buat file pemicu `/sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.enable` (atau jalankan [`scripts/toggle_trace.sh`](scripts/toggle_trace.sh) `enable`), lalu buka ulang Tokopedia.
-- **Output:** NDJSON ringkas di `/sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.jsonl` (auto-rotate 25 MB) dan cermin logcat tag `TkpdTrace`.
+- **Lokasi output otomatis (dipilih urutan pertama yang bisa ditulis oleh proses aplikasi):**
+  1. `/data/local/tmp/tkpd_trace.jsonl` (langsung terpakai bila sudah pre-created `chmod 0666` atau SELinux permissive)
+  2. `/sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.jsonl` (bisa langsung ditarik via `adb pull` tanpa root)
+  3. `/data/user/0/com.tokopedia.tkpd/cache/tkpd_trace.jsonl` (selalu bisa ditulis sejak cold-start paling awal)
+- **Live monitor & rotasi:** otomatis rotate pada 25 MB (`.jsonl.1`), dicerminkan live ke `logcat -s TkpdTrace` (baris pertama `[java:trace_init]` mencetak lokasi file aktif), dan nama file `tkpd_trace` disembunyikan dari cek file aplikasi target.
+- **Mematikan trace (opsional):** buat file kosong `tkpd_trace.disable` di salah satu direktori di atas (atau jalankan `./scripts/toggle_trace.sh disable`).
 - **Target yang direkam di lapisan Java (terverifikasi dari `Tokopedia_45.0.3.apk`):**
-  - `ms.bd.o.k.a` (MetaSec native dispatcher; opcode dekripsi string `0x01000001` dilewati kecuali file pemicu berisi `verbose`)
+  - `ms.bd.o.k.a` (MetaSec native dispatcher; opcode dekripsi string `0x01000001` dilewati kecuali file `tkpd_trace.verbose` dibuat)
   - `com.tts.mobsec.matrix.CSProxy.a` (OECSec native dispatcher)
-  - `ms.bd.o.n2$a.onCallToAddSecurityFactor` & `AbsCronetDependAdapter.onCallToAddSecurityFactor`
+  - `AbsCronetDependAdapter.onCallToAddSecurityFactor` (menghindari hook langsung `ms.bd.o.n2$a` agar `Throwable` stacktrace internal MetaSec tetap bersih)
   - `ms.bd.o.g2.frameSign` & `DmtSec.frameSign`
   - `EncryptorUtil.ttEncrypt`, `JNIUtils.getInInfos`, `Sword.*`, `piposecuritysdk.Signature.*`, `ProbeService`
-  - Sanitasi otomatis stack trace `ms.bd.o.o1.LIZIZ` & `cs.bd.o.a1.LIZ` saat trace aktif
+  - Sanitasi otomatis stack trace `ms.bd.o.o1.LIZIZ` & `cs.bd.o.a1.LIZ`
 - **Target yang direkam di lapisan Native (`libcleanenv.so`):**
   - `got_patch` (modul & jumlah slot GOT yang dipatch), `prop_get`/`prop_find` (termasuk spoof), `open_hide`/`fopen_hide`/`stat_hide`/`access_hide`, `proc_open`/`proc_fopen`, `ioctl_vpn_hide`, `getifaddrs_vpn_rename`, `popen`, `dlopen`, dan `dlsym`.
 - **Analisis log di PC atau SSH:** tarik file dengan `./scripts/toggle_trace.sh pull tkpd_trace.jsonl` lalu analisis dengan `python3 scripts/analyze_trace.py tkpd_trace.jsonl`.
@@ -142,8 +146,8 @@ Tersedia di [`scripts/ksu_props_and_hide.sh`](scripts/ksu_props_and_hide.sh).
 
 ## Cara Pemasangan
 
-1. Unduh file `TkpdCleanEnv-v1.3.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
-2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.3.apk` atau pasang langsung dari perangkat).
+1. Unduh file `TkpdCleanEnv-v1.4.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
+2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.4.apk` atau pasang langsung dari perangkat).
 3. Buka **Vector / LSPosed Manager** -> menu **Modules** -> aktifkan **System Audio Helper** (`id.tkpd.cleanenv`).
 4. Pastikan scope modul **hanya mencentang `com.tokopedia.tkpd`**.
 5. *(Direkomendasikan pada KernelSU Next + SUSFS)*:
@@ -176,16 +180,16 @@ gradle assembleRelease --no-daemon
 # 3. Align & sign APK dengan keystore milik sendiri
 zipalign -f -p 4 \
   app/build/outputs/apk/release/app-release-unsigned.apk \
-  TkpdCleanEnv-v1.3-aligned.apk
+  TkpdCleanEnv-v1.4-aligned.apk
 
 apksigner sign \
   --ks /path/to/your-release.jks \
   --ks-key-alias your-alias \
-  --out TkpdCleanEnv-v1.3.apk \
-  TkpdCleanEnv-v1.3-aligned.apk
+  --out TkpdCleanEnv-v1.4.apk \
+  TkpdCleanEnv-v1.4-aligned.apk
 
 # 4. Verifikasi signature v2/v3
-apksigner verify --verbose TkpdCleanEnv-v1.3.apk
+apksigner verify --verbose TkpdCleanEnv-v1.4.apk
 ```
 
 ---
@@ -195,7 +199,7 @@ apksigner verify --verbose TkpdCleanEnv-v1.3.apk
 - **Raw syscall (`svc #0`):** Hook PLT/GOT di userspace hanya mencegat pemanggilan melalui tabel impor `libc`/`libdl` dan `dlsym`. Jika library native membaca `/proc/self/maps` atau `/proc/self/mounts` menggunakan instruksi `svc #0` langsung, penyembunyian harus didukung oleh kernel **SUSFS** dan `umount` KernelSU.
 - **Permukaan deteksi ART & GOT:** Setiap method Java yang di-hook oleh Vector/LSPlant mengalami perubahan `ArtMethod`, dan slot GOT yang dipatch menunjuk ke alamat `libcleanenv.so`. Jika perangkat sudah memakai kernel SUSFS penuh dan hanya membutuhkan proteksi Java minimal, konfigurasi dapat disederhanakan sesuai hasil uji di perangkat masing-masing.
 - **Cakupan modul:** Modul ini tidak menonaktifkan SSL pinning dan tidak memodifikasi protokol/signing request aplikasi.
-- **Status verifikasi build:** Source `v1.3` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.3.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
+- **Status verifikasi build:** Source `v1.4` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.4.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
 
 ---
 
