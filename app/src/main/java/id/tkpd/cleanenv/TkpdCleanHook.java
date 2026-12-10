@@ -6,6 +6,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Process;
 import java.io.File;
+import java.lang.reflect.Method;
 import java.net.Proxy;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -21,6 +22,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
@@ -37,6 +39,19 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
     private static final String TARGET_PKG = "com.tokopedia.tkpd";
     private static volatile String sModuleApkPath;
     private static volatile boolean sNativeReady;
+    private static final Set<Class<?>> sHookedProxySelectors = Collections.newSetFromMap(new ConcurrentHashMap<Class<?>, Boolean>());
+
+    private static final String[] NATIVE_TARGET_LIBS = new String[]{
+            "metasec_ov",
+            "oecsec_ov",
+            "pipo-security-sdk",
+            "bcabridgelibrary",
+            "encryptor",
+            "bd-install",
+            "bdsword",
+            "ttcrypto",
+            "sscronet"
+    };
 
     private static native void nativeInitHooks();
     private static native void nativeRefreshHooks();
@@ -241,12 +256,32 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
         }
     }
 
+    private static boolean isTargetNativeLibArg(Object[] args) {
+        if (args == null) {
+            return false;
+        }
+        for (Object arg : args) {
+            if (arg instanceof String) {
+                String low = ((String) arg).toLowerCase(Locale.ROOT);
+                for (String key : NATIVE_TARGET_LIBS) {
+                    if (low.contains(key)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private static void hookLibraryLoads() {
+        // NEVER hook @CallerSensitive System.load / System.loadLibrary / Runtime.load / Runtime.loadLibrary:
+        // wrapping them changes Reflection.getCallerClass() to the hook bridge (boot ClassLoader),
+        // causing JNI_OnLoad FindClass() in app libraries such as libkeva.so to return null and abort ART.
         try {
             XC_MethodHook refreshAfterLoad = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (sNativeReady) {
+                    if (sNativeReady && isTargetNativeLibArg(param.args)) {
                         try {
                             nativeRefreshHooks();
                         } catch (Throwable ignored) {
@@ -256,8 +291,6 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
             };
             XposedBridge.hookAllMethods(Runtime.class, "loadLibrary0", refreshAfterLoad);
             XposedBridge.hookAllMethods(Runtime.class, "load0", refreshAfterLoad);
-            XposedBridge.hookAllMethods(System.class, "loadLibrary", refreshAfterLoad);
-            XposedBridge.hookAllMethods(System.class, "load", refreshAfterLoad);
         } catch (Throwable ignored) {
         }
     }
@@ -603,14 +636,18 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                 protected void afterHookedMethod(MethodHookParam param) {
                     Object sel = param.getResult();
                     if (sel != null) {
-                        try {
-                            XposedBridge.hookAllMethods(sel.getClass(), "select", new XC_MethodHook() {
-                                @Override
-                                protected void beforeHookedMethod(MethodHookParam p) {
-                                    p.setResult(Collections.singletonList(Proxy.NO_PROXY));
-                                }
-                            });
-                        } catch (Throwable ignored) {
+                        Class<?> selCls = sel.getClass();
+                        if (sHookedProxySelectors.add(selCls)) {
+                            try {
+                                XposedBridge.hookAllMethods(selCls, "select", new XC_MethodHook() {
+                                    @Override
+                                    protected void beforeHookedMethod(MethodHookParam p) {
+                                        p.setResult(Collections.singletonList(Proxy.NO_PROXY));
+                                    }
+                                });
+                            } catch (Throwable ignored) {
+                                sHookedProxySelectors.remove(selCls);
+                            }
                         }
                     }
                 }
@@ -620,6 +657,7 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
 
         try {
             Class<?> netIf = XposedHelpers.findClass("java.net.NetworkInterface", cl);
+            final Method getNameMethod = netIf.getDeclaredMethod("getName");
             XC_MethodHook renameIfHook = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -637,7 +675,7 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                     if (param.thisObject != null) {
                         try {
                             Object orig = XposedBridge.invokeOriginalMethod(
-                                    netIf.getDeclaredMethod("getName"),
+                                    getNameMethod,
                                     param.thisObject,
                                     new Object[0]
                             );

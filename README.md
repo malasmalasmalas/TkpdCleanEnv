@@ -12,7 +12,7 @@ Modul ini dirancang agar perangkat tetap bisa dikontrol lewat **ADB / QtScrcpy**
 |---|---|
 | Nama Modul / Label Aplikasi | `System Audio Helper` |
 | Application ID | `id.tkpd.cleanenv` |
-| Versi Saat Ini | `1.1` (`versionCode = 2`) |
+| Versi Saat Ini | `1.2` (`versionCode = 3`) |
 | Entry Point Xposed | `id.tkpd.cleanenv.TkpdCleanHook` (`assets/xposed_init`) |
 | Native Library | `libcleanenv.so` (`arm64-v8a`, `armeabi-v7a`, page alignment 16 KB, uncompressed di APK) |
 | Target Scope Default | `com.tokopedia.tkpd` (`res/values/arrays.xml`) |
@@ -28,7 +28,7 @@ Target utama yang dianalisis secara statis dan menjadi acuan implementasi modul 
 - **Package Name:** `com.tokopedia.tkpd`
 - **Versi Acuan Analisis:** `v45.0.3` (`versionCode = 450003`, `manifest_version_code = 320450003`)
 
-Daftar komponen dan titik deteksi yang diverifikasi dari hasil analisis DEX (`classes11.dex`, `classes15.dex`, `classes17.dex`, `classes25.dex`) serta tabel simbol ELF native:
+Daftar komponen dan titik deteksi yang diverifikasi dari hasil analisis DEX (`classes11.dex`, `classes15.dex`, `classes17.dex` pada split APK / `classes23.dex` pada universal APK `arm64-v8a`, `classes25.dex`) serta tabel simbol ELF native (`arm64-v8a` & `armeabi-v7a`):
 
 | Komponen / Library | Sumber Bukti | Sinyal / API yang Dibaca | Penanganan di TkpdCleanEnv |
 |---|---|---|---|
@@ -38,7 +38,7 @@ Daftar komponen dan titik deteksi yang diverifikasi dari hasil analisis DEX (`cl
 | **Legacy Device Fingerprint (`X/M7F.java` / `FingerPrintNew`)** | `classes11.dex` | `Build.TAGS` (`test-keys`), pengecekan 10+ path biner `su` dan `Superuser.apk` | Ditutup melalui normalisasi `Build.TAGS`, `File.exists`, serta `open`/`stat`/`access` di native. |
 | **MetaSec (`libmetasec_ov.so` & `ms.bd.o.*`)** | Simbol ELF `libmetasec_ov.so`, `ms/bd/o/h2.java`, `n2.java`, `o1.java`, `p1.java`, `d0.java` | Checksum `.text` saat `JNI_OnLoad`; anti-debug `fork()` + `prctl` + `ptrace(PTRACE_TRACEME)` + scan `/proc/<pid>/task`; impor `__system_property_find`, `__system_property_read`, `open`/`fopen`/`stat`/`access`/`readlink`/`opendir`/`readdir`, `dlopen`/`dlsym`; inspeksi stack trace setiap 30 panggilan `onCallToAddSecurityFactor` (`ms.bd.o.n2`, `o1`, `p1`) | Tidak menyentuh byte `.text` `libmetasec_ov.so` ataupun `libc.so`; tidak meng-hook kelas `ms.bd.o.*` agar frame hook tidak masuk ke stack trace; mencegat impor via PLT/GOT & `dlsym` dan membatasi filter `/proc` ke `getpid()` agar proses child `fork()` tidak terganggu. |
 | **OECSec (`liboecsec_ov.so` & `cs.bd.o.*`)** | Simbol ELF `liboecsec_ov.so`, `cs/bd/o/a1.java`, `b1.java`, `r.java` | Impor `__system_property_find`, `__system_property_read`, `open`/`fopen`/`stat`/`access`/`readlink`/`opendir`/`readdir`, `fork`/`prctl`/`kill`; inspeksi stack trace di `cs.bd.o.a1`/`b1` | Dicegat via PLT/GOT & `dlsym` tanpa menyentuh `cs.bd.o.*`. |
-| **Library Native Lain dalam Scope GOT** | `is_target_module()` pada `tkpd_cleanenv.cpp` | `libEncryptor.so`, `libbd-install.so`, `libbdsword.so`, `libttcrypto.so`, `libpipo-security-sdk.so`, `libbcabridgelibrary.so`, `libsscronet.so`, serta seluruh `.so` di bawah `/data/` | Seluruh `.so` aplikasi di `/data/` otomatis dipindai dan dipatch ulang slot GOT-nya saat `JNI_OnLoad`, `dlopen`, `android_dlopen_ext`, dan `Runtime.loadLibrary0`. |
+| **Library Native Lain dalam Scope GOT** | `is_target_module()` pada `tkpd_cleanenv.cpp` | `libEncryptor.so`, `libbd-install.so`, `libbdsword.so`, `libttcrypto.so`, `libpipo-security-sdk.so`, `libbcabridgelibrary.so`, `libsscronet.so` | Hanya 9 library keamanan/jaringan eksplisit yang dipatch GOT-nya; library runtime seperti `libkeva.so`, `libc++_shared.so`, `libshadowhook.so`, dan `libavocadoguard.so` sengaja tidak disentuh. |
 
 ---
 
@@ -54,7 +54,7 @@ Mekanisme yang dipasang di lapisan Java:
 
 1. **Pemuatan & Penyegaran Native Otomatis**
    - Memuat `libcleanenv.so` langsung dari APK (`<module.apk>!/lib/<abi>/libcleanenv.so` atau fallback `lib/<arch>/libcleanenv.so`) karena `android:extractNativeLibs="false"` dan `useLegacyPackaging = false`.
-   - Memanggil `nativeInitHooks()` saat inisialisasi, serta meng-hook `Runtime.loadLibrary0`, `Runtime.load0`, `System.loadLibrary`, dan `System.load` untuk memanggil `nativeRefreshHooks()` setiap kali aplikasi memuat `.so` tambahan secara dinamis.
+   - Memanggil `nativeInitHooks()` saat inisialisasi, serta meng-hook hanya method non-`@CallerSensitive` `Runtime.loadLibrary0` dan `Runtime.load0` untuk memicu `nativeRefreshHooks()` **khusus saat library target keamanan/jaringan dimuat**. Method `@CallerSensitive` (`System.load`, `System.loadLibrary`) sengaja tidak di-hook agar `Reflection.getCallerClass()` tetap mempertahankan `PathClassLoader` aplikasi saat `JNI_OnLoad` (mencegah crash `FindClass` pada `libkeva.so`).
 2. **Developer Options, ADB, & Pengaturan Proxy (`Settings$Global`, `Settings$Secure`, `Settings$System`)**
    - Meng-hook `getInt`, `getIntForUser`, `getString`, dan `getStringForUser`.
    - Kunci `adb_enabled`, `development_settings_enabled`, `adb_wifi_enabled` dikembalikan `0` (int) atau `"0"` (String).
@@ -99,7 +99,7 @@ Diimplementasikan di [`app/src/main/cpp/tkpd_cleanenv.cpp`](app/src/main/cpp/tkp
 Alih-alih memasang inline hook yang menimpa instruksi fungsi pada segmen `.text` (yang langsung memicu gagal checksum `JNI_OnLoad` di `libmetasec_ov.so` atau deteksi CRC pada `libc.so`), `libcleanenv.so` menggunakan teknik **ELF GOT/PLT relocation patching**:
 
 1. Memanggil `dl_iterate_phdr` untuk mengiterasi seluruh shared object yang termuat di ruang alamat proses.
-2. Menyaring target lewat `is_target_module()`: melewati modul sendiri (`cleanenv`) dan seluruh library sistem (`/system/`, `/apex/`, `/vendor/`, `/product/`, `/system_ext/`, `/odm/`), dan hanya memproses library aplikasi di `/data/` serta daftar library keamanan/jaringan target (`libmetasec_ov.so`, `liboecsec_ov.so`, `libEncryptor.so`, `libbd-install.so`, `libbdsword.so`, `libttcrypto.so`, `libpipo-security-sdk.so`, `libbcabridgelibrary.so`, `libsscronet.so`).
+2. Menyaring target lewat `is_target_module()`: melewati modul sendiri (`cleanenv`) dan seluruh library sistem (`/system/`, `/apex/`, `/vendor/`, `/product/`, `/system_ext/`, `/odm/`), serta **hanya** memproses 9 library keamanan/jaringan target eksplisit (`libmetasec_ov.so`, `liboecsec_ov.so`, `libEncryptor.so`, `libbd-install.so`, `libbdsword.so`, `libttcrypto.so`, `libpipo-security-sdk.so`, `libbcabridgelibrary.so`, `libsscronet.so`) dengan proteksi mutex `g_got_mu` agar library runtime aplikasi (`libkeva.so`, `libc++_shared.so`, `libshadowhook.so`, `libavocadoguard.so`) tidak pernah disentuh.
 3. Membaca program header `PT_DYNAMIC` dan `PT_GNU_RELRO`, lalu menelusuri tabel relokasi `DT_JMPREL`, `DT_REL`, dan `DT_RELA` untuk tipe `R_AARCH64_JUMP_SLOT` / `R_AARCH64_GLOB_DAT` / `R_AARCH64_ABS64` (ARM64) serta `R_ARM_JUMP_SLOT` / `R_ARM_GLOB_DAT` / `R_ARM_ABS32` (ARMv7).
 4. Untuk setiap simbol yang cocok, membuka sementara proteksi halaman GOT menjadi `PROT_READ | PROT_WRITE` via `mprotect`, mengganti pointer slot ke wrapper di `libcleanenv.so`, memanggil `__builtin___clear_cache`, lalu mengembalikan halaman di rentang `PT_GNU_RELRO` menjadi `PROT_READ`.
 5. Wrapper di dalam `libcleanenv.so` memanggil fungsi `libc` asli secara langsung (karena GOT milik `libcleanenv.so` sendiri tidak dipatch), dan mencegat `dlopen`, `android_dlopen_ext`, serta `dlsym` untuk menangani simbol yang di-resolve secara dinamis saat runtime.
@@ -128,8 +128,8 @@ Tersedia di [`scripts/ksu_props_and_hide.sh`](scripts/ksu_props_and_hide.sh).
 
 ## Cara Pemasangan
 
-1. Unduh file `TkpdCleanEnv-v1.1.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
-2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.1.apk` atau pasang langsung dari perangkat).
+1. Unduh file `TkpdCleanEnv-v1.2.apk` dari halaman **GitHub Releases** dan verifikasi checksum SHA-256 terhadap `SHA256SUMS.txt`.
+2. Instal APK ke perangkat Android (`adb install -r TkpdCleanEnv-v1.2.apk` atau pasang langsung dari perangkat).
 3. Buka **Vector / LSPosed Manager** -> menu **Modules** -> aktifkan **System Audio Helper** (`id.tkpd.cleanenv`).
 4. Pastikan scope modul **hanya mencentang `com.tokopedia.tkpd`**.
 5. *(Direkomendasikan pada KernelSU Next + SUSFS)*:
@@ -162,16 +162,16 @@ gradle assembleRelease --no-daemon
 # 3. Align & sign APK dengan keystore milik sendiri
 zipalign -f -p 4 \
   app/build/outputs/apk/release/app-release-unsigned.apk \
-  TkpdCleanEnv-v1.1-aligned.apk
+  TkpdCleanEnv-v1.2-aligned.apk
 
 apksigner sign \
   --ks /path/to/your-release.jks \
   --ks-key-alias your-alias \
-  --out TkpdCleanEnv-v1.1.apk \
-  TkpdCleanEnv-v1.1-aligned.apk
+  --out TkpdCleanEnv-v1.2.apk \
+  TkpdCleanEnv-v1.2-aligned.apk
 
 # 4. Verifikasi signature v2/v3
-apksigner verify --verbose TkpdCleanEnv-v1.1.apk
+apksigner verify --verbose TkpdCleanEnv-v1.2.apk
 ```
 
 ---
@@ -181,7 +181,7 @@ apksigner verify --verbose TkpdCleanEnv-v1.1.apk
 - **Raw syscall (`svc #0`):** Hook PLT/GOT di userspace hanya mencegat pemanggilan melalui tabel impor `libc`/`libdl` dan `dlsym`. Jika library native membaca `/proc/self/maps` atau `/proc/self/mounts` menggunakan instruksi `svc #0` langsung, penyembunyian harus didukung oleh kernel **SUSFS** dan `umount` KernelSU.
 - **Permukaan deteksi ART & GOT:** Setiap method Java yang di-hook oleh Vector/LSPlant mengalami perubahan `ArtMethod`, dan slot GOT yang dipatch menunjuk ke alamat `libcleanenv.so`. Jika perangkat sudah memakai kernel SUSFS penuh dan hanya membutuhkan proteksi Java minimal, konfigurasi dapat disederhanakan sesuai hasil uji di perangkat masing-masing.
 - **Cakupan modul:** Modul ini tidak menonaktifkan SSL pinning dan tidak memodifikasi protokol/signing request aplikasi.
-- **Status verifikasi build:** Source `v1.1` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.1.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
+- **Status verifikasi build:** Source `v1.2` terkompilasi penuh untuk `arm64-v8a` dan `armeabi-v7a`, serta APK rilis `TkpdCleanEnv-v1.2.apk` terverifikasi `apksigner` (APK Signature Scheme v2 & v3). Pengujian runtime penuh pada alur checkout live bergantung pada konfigurasi ROM, versi KernelSU/SUSFS, dan versi aplikasi di perangkat pengguna.
 
 ---
 

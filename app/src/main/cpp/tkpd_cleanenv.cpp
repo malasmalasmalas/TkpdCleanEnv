@@ -270,6 +270,7 @@ static void sanitize_proc_buffer(ProcKind kind, std::string& s) {
 }
 
 static std::mutex g_state_mu;
+static std::mutex g_got_mu;
 static std::unordered_map<const prop_info*, std::string> g_prop_cache;
 static std::unordered_map<int, ProcKind> g_fd_map;
 static std::unordered_map<FILE*, ProcKind> g_file_map;
@@ -782,8 +783,9 @@ static bool is_target_module(const char* path) {
         strncmp(path, "/system_ext/", 12) == 0 || strncmp(path, "/odm/", 5) == 0) {
         return false;
     }
-    return strstr(path, "/data/") != nullptr ||
-           strstr(path, "libmetasec_ov.so") != nullptr ||
+    // Patch ONLY verified security, anti-fraud, and network libraries; avoid touching
+    // unrelated runtime libraries (libkeva.so, libc++_shared.so, libshadowhook.so, libavocadoguard.so).
+    return strstr(path, "libmetasec_ov.so") != nullptr ||
            strstr(path, "liboecsec_ov.so") != nullptr ||
            strstr(path, "libEncryptor.so") != nullptr ||
            strstr(path, "libbd-install.so") != nullptr ||
@@ -921,6 +923,7 @@ static int phdr_cb(struct dl_phdr_info* info, size_t /*size*/, void* /*data*/) {
 }
 
 static void refresh_got_hooks() {
+    std::lock_guard<std::mutex> lk(g_got_mu);
     dl_iterate_phdr(phdr_cb, nullptr);
 }
 

@@ -2,6 +2,25 @@
 
 Semua perubahan penting pada modul **TkpdCleanEnv** (`id.tkpd.cleanenv`) dicatat di berkas ini.
 
+## [1.2] - 2026-12-10
+
+### Diperbaiki
+- **Crash startup `JNI DETECTED ERROR IN APPLICATION: java_class == null` pada `libkeva.so` (`JNI_OnLoad`):**
+  - Menghapus hook pada method `@CallerSensitive` `System.load` dan `System.loadLibrary` di `TkpdCleanHook.java`. Sebelumnya, membungkus `System.load` lewat trampoline Vector mengubah hasil `Reflection.getCallerClass()` menjadi classloader bridge/boot (`null`), sehingga `FindClass` di `JNI_OnLoad` milik library aplikasi (seperti `libkeva.so` yang dimuat oleh `com.bytedance.librarian.LibrarianImpl`) gagal menemukan kelas aplikasi dan memicu abort ART.
+  - Menyisakan hook hanya pada method non-`@CallerSensitive` `Runtime.load0` dan `Runtime.loadLibrary0`, serta memfilter panggilan `nativeRefreshHooks()` agar hanya dieksekusi ketika nama/path library cocok dengan 9 library target keamanan/jaringan.
+- **Penyempitan target GOT native & keamanan konkurensi (`tkpd_cleanenv.cpp`):**
+  - Menghapus wildcard `strstr(path, "/data/")` di `is_target_module()` sehingga hanya 9 library target eksplisit (`libmetasec_ov.so`, `liboecsec_ov.so`, `libpipo-security-sdk.so`, `libbcabridgelibrary.so`, `libEncryptor.so`, `libbd-install.so`, `libbdsword.so`, `libttcrypto.so`, `libsscronet.so`) yang dipatch GOT-nya; library runtime seperti `libkeva.so`, `libc++_shared.so`, `libshadowhook.so`, dan `libavocadoguard.so` tidak lagi disentuh.
+  - Menambahkan mutex terpisah `g_got_mu` pada `refresh_got_hooks()` untuk mencegah race condition `dl_iterate_phdr` / `mprotect` antar thread.
+- **Mencegah penumpukan hook `ProxySelector` & overhead refleksi (`TkpdCleanHook.java`):**
+  - Menambahkan guard `sHookedProxySelectors` (`ConcurrentHashMap`) agar `ProxySelector.select` hanya di-hook satu kali per kelas.
+  - Melakukan cache `NetworkInterface.getDeclaredMethod("getName")` sekali di luar callback `isVirtual`.
+
+### Diubah
+- Menaikkan versi aplikasi menjadi `versionCode = 3`, `versionName = "1.2"`.
+- Memperbarui dokumentasi target `Tokopedia_45.0.3.apk` universal (`arm64-v8a` & `armeabi-v7a`).
+
+---
+
 ## [1.1] - 2026-12-10
 
 ### Ditambahkan
