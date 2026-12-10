@@ -7,9 +7,6 @@ import android.content.pm.PackageManager;
 import android.os.Process;
 import java.io.File;
 import java.lang.reflect.Method;
-import java.net.Proxy;
-import java.net.ProxySelector;
-import java.net.URI;
 import java.net.URL;
 import java.security.CodeSource;
 import java.util.ArrayList;
@@ -22,7 +19,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
@@ -39,7 +35,6 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
     private static final String TARGET_PKG = "com.tokopedia.tkpd";
     private static volatile String sModuleApkPath;
     private static volatile boolean sNativeReady;
-    private static final Set<Class<?>> sHookedProxySelectors = Collections.newSetFromMap(new ConcurrentHashMap<Class<?>, Boolean>());
 
     private static final String[] NATIVE_TARGET_LIBS = new String[]{
             "metasec_ov",
@@ -49,12 +44,12 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
             "encryptor",
             "bd-install",
             "bdsword",
-            "ttcrypto",
-            "sscronet"
+            "ttcrypto"
     };
 
     private static native void nativeInitHooks();
     private static native void nativeRefreshHooks();
+    private static native void nativeSetTraceConfig(boolean enabled, String logPath);
 
     private static final Set<String> HIDDEN_SETTING_KEYS = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList("adb_enabled", "development_settings_enabled", "adb_wifi_enabled")
@@ -167,6 +162,59 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
         return low.startsWith("tun") || low.startsWith("tap") || low.startsWith("ppp") || low.startsWith("wg") || low.startsWith("ipsec");
     }
 
+    /**
+     * Returns true when a proxy/VPN query originates from Tokopedia's real HTTP/TLS transport stack
+     * (Chromium Cronet, TTNet, OkHttp, WebView, Java URLConnection) so traffic continues routing
+     * into Reqable VPN/Proxy, while security/anti-fraud detectors still receive clean spoofed values.
+     */
+    private static boolean isNetworkTransportCaller() {
+        StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+        int limit = Math.min(stack.length, 28);
+        boolean seenTransport = false;
+        for (int i = 2; i < limit; i++) {
+            String cls = stack[i].getClassName();
+            if (cls == null) continue;
+            if (cls.startsWith("id.tkpd.cleanenv.")
+                    || cls.startsWith("de.robv.android.xposed.")
+                    || cls.startsWith("Vector_")
+                    || cls.startsWith("java.lang.reflect.")
+                    || cls.equals("java.lang.Thread")
+                    || cls.equals("java.lang.System")
+                    || cls.equals("java.net.NetworkInterface")
+                    || cls.startsWith("android.net.ConnectivityManager")
+                    || cls.startsWith("android.net.LinkProperties")
+                    || cls.startsWith("android.net.NetworkCapabilities")
+                    || cls.startsWith("android.net.NetworkInfo")
+                    || cls.startsWith("android.provider.Settings")) {
+                continue;
+            }
+            // Security/telemetry SDK callers always receive spoofed clean values.
+            if (cls.startsWith("ms.bd.o.")
+                    || cls.startsWith("cs.bd.o.")
+                    || cls.startsWith("com.tts.mobsec.")
+                    || cls.startsWith("com.ss.android.ugc.aweme.pipo.probe.")
+                    || cls.startsWith("com.bytedance.pipo.")) {
+                return false;
+            }
+            if (cls.startsWith("com.ttnet.org.chromium.")
+                    || cls.startsWith("org.chromium.")
+                    || cls.startsWith("com.bytedance.ttnet.")
+                    || cls.startsWith("com.bytedance.frameworks.baselib.network.")
+                    || cls.startsWith("okhttp3.")
+                    || cls.startsWith("com.android.okhttp.")
+                    || cls.startsWith("com.squareup.okhttp.")
+                    || cls.startsWith("java.net.")
+                    || cls.startsWith("javax.net.")
+                    || cls.startsWith("sun.net.")
+                    || cls.startsWith("libcore.net.")
+                    || cls.startsWith("android.webkit.")
+                    || cls.startsWith("com.android.org.conscrypt.")) {
+                seenTransport = true;
+            }
+        }
+        return seenTransport;
+    }
+
     private static boolean isHiddenPackage(String pkg) {
         if (pkg == null) {
             return false;
@@ -190,6 +238,7 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
         if (lpparam == null || !TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
+        TkpdTracer.init();
         initNativeLayer();
         hookLibraryLoads();
         hookSettings("android.provider.Settings$Global", lpparam.classLoader);
@@ -203,6 +252,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
         hookPackageManager(lpparam.classLoader);
         hookNetworkProxyAndVpn(lpparam.classLoader);
         hookRootShellAndFiles();
+        if (TkpdTracer.isEnabled()) {
+            TkpdTracer.installJavaHooks(lpparam.classLoader);
+        }
     }
 
     private static String resolveModuleApkPath() {
@@ -249,6 +301,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
             try {
                 System.load(soPath);
                 sNativeReady = true;
+                if (TkpdTracer.isEnabled()) {
+                    nativeSetTraceConfig(true, TkpdTracer.getLogPath());
+                }
                 nativeInitHooks();
                 return;
             } catch (Throwable ignored) {
@@ -304,6 +359,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                     if (param.args.length >= 2 && param.args[1] instanceof String) {
                         String key = (String) param.args[1];
                         if (HIDDEN_SETTING_KEYS.contains(key)) {
+                            if (TkpdTracer.isEnabled()) {
+                                TkpdTracer.emit("java", "clean_hit", clsName + ":" + key, "0");
+                            }
                             param.setResult(0);
                         }
                     }
@@ -315,8 +373,17 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                     if (param.args.length >= 2 && param.args[1] instanceof String) {
                         String key = (String) param.args[1];
                         if (HIDDEN_SETTING_KEYS.contains(key)) {
+                            if (TkpdTracer.isEnabled()) {
+                                TkpdTracer.emit("java", "clean_hit", clsName + ":" + key, "\"0\"");
+                            }
                             param.setResult("0");
                         } else if (HIDDEN_PROXY_SETTINGS.contains(key)) {
+                            if (isNetworkTransportCaller()) {
+                                return;
+                            }
+                            if (TkpdTracer.isEnabled()) {
+                                TkpdTracer.emit("java", "clean_hit", clsName + ":" + key, "null");
+                            }
                             param.setResult(null);
                         }
                     }
@@ -409,6 +476,12 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                     if (param.args.length >= 1 && param.args[0] instanceof String) {
                         String key = (String) param.args[0];
                         if (HIDDEN_SYS_PROPS.contains(key)) {
+                            if (isNetworkTransportCaller()) {
+                                return;
+                            }
+                            if (TkpdTracer.isEnabled()) {
+                                TkpdTracer.emit("java", "clean_hit", "System.getProperty:" + key, "null");
+                            }
                             param.setResult(param.args.length >= 2 ? param.args[1] : null);
                         }
                     }
@@ -417,6 +490,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
             XposedBridge.hookAllMethods(System.class, "getProperties", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    if (isNetworkTransportCaller()) {
+                        return;
+                    }
                     Object res = param.getResult();
                     if (res instanceof Properties) {
                         Properties props = (Properties) res;
@@ -474,6 +550,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                     if (param.args.length >= 1 && param.args[0] instanceof String) {
                         String pkg = (String) param.args[0];
                         if (isHiddenPackage(pkg)) {
+                            if (TkpdTracer.isEnabled()) {
+                                TkpdTracer.emit("java", "clean_hit", "pm:" + pkg, "NameNotFound");
+                            }
                             param.setThrowable(new PackageManager.NameNotFoundException(pkg));
                         }
                     }
@@ -529,6 +608,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
             XposedBridge.hookAllMethods(connMgr, "getDefaultProxy", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
+                    if (isNetworkTransportCaller()) {
+                        return;
+                    }
                     param.setResult(null);
                 }
             });
@@ -536,6 +618,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (param.args.length >= 1 && param.args[0] instanceof Integer && ((Integer) param.args[0]) == 17) {
+                        if (isNetworkTransportCaller()) {
+                            return;
+                        }
                         param.setResult(null);
                     }
                 }
@@ -548,6 +633,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
             XposedBridge.hookAllMethods(linkProps, "getHttpProxy", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
+                    if (isNetworkTransportCaller()) {
+                        return;
+                    }
                     param.setResult(null);
                 }
             });
@@ -560,7 +648,7 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     Object res = param.getResult();
-                    if (res instanceof Integer && ((Integer) res) == 17) {
+                    if (res instanceof Integer && ((Integer) res) == 17 && !isNetworkTransportCaller()) {
                         param.setResult(0);
                     }
                 }
@@ -569,7 +657,7 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     Object res = param.getResult();
-                    if (res instanceof String && "VPN".equalsIgnoreCase((String) res)) {
+                    if (res instanceof String && "VPN".equalsIgnoreCase((String) res) && !isNetworkTransportCaller()) {
                         param.setResult("MOBILE");
                     }
                 }
@@ -583,6 +671,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (param.args.length >= 1 && param.args[0] instanceof Integer && ((Integer) param.args[0]) == 4) {
+                        if (isNetworkTransportCaller()) {
+                            return;
+                        }
                         param.setResult(false);
                     }
                 }
@@ -591,6 +682,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (param.args.length >= 1 && param.args[0] instanceof Integer && ((Integer) param.args[0]) == 15) {
+                        if (isNetworkTransportCaller()) {
+                            return;
+                        }
                         param.setResult(true);
                     }
                 }
@@ -608,7 +702,7 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                                 break;
                             }
                         }
-                        if (hasVpn) {
+                        if (hasVpn && !isNetworkTransportCaller()) {
                             int count = 0;
                             for (int t : arr) {
                                 if (t != 4) count++;
@@ -630,30 +724,8 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
         } catch (Throwable ignored) {
         }
 
-        try {
-            XposedBridge.hookAllMethods(ProxySelector.class, "getDefault", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    Object sel = param.getResult();
-                    if (sel != null) {
-                        Class<?> selCls = sel.getClass();
-                        if (sHookedProxySelectors.add(selCls)) {
-                            try {
-                                XposedBridge.hookAllMethods(selCls, "select", new XC_MethodHook() {
-                                    @Override
-                                    protected void beforeHookedMethod(MethodHookParam p) {
-                                        p.setResult(Collections.singletonList(Proxy.NO_PROXY));
-                                    }
-                                });
-                            } catch (Throwable ignored) {
-                                sHookedProxySelectors.remove(selCls);
-                            }
-                        }
-                    }
-                }
-            });
-        } catch (Throwable ignored) {
-        }
+        // Do NOT hook ProxySelector.getDefault().select() to NO_PROXY: real HTTP clients (OkHttp/URLConnection)
+        // rely on ProxySelector to route traffic through Reqable, while PIPO Probe / MetaSec do not use it.
 
         try {
             Class<?> netIf = XposedHelpers.findClass("java.net.NetworkInterface", cl);
@@ -662,7 +734,10 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     Object res = param.getResult();
-                    if (res instanceof String && isVpnIfaceName((String) res)) {
+                    if (res instanceof String && isVpnIfaceName((String) res) && !isNetworkTransportCaller()) {
+                        if (TkpdTracer.isEnabled()) {
+                            TkpdTracer.emit("java", "clean_hit", "NetworkInterface:" + res, "rmnet_data0");
+                        }
                         param.setResult("rmnet_data0");
                     }
                 }
@@ -679,7 +754,7 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                                     param.thisObject,
                                     new Object[0]
                             );
-                            if (orig instanceof String && isVpnIfaceName((String) orig)) {
+                            if (orig instanceof String && isVpnIfaceName((String) orig) && !isNetworkTransportCaller()) {
                                 param.setResult(false);
                             }
                         } catch (Throwable ignored) {
@@ -691,6 +766,9 @@ public final class TkpdCleanHook implements IXposedHookZygoteInit, IXposedHookLo
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (param.args.length >= 1 && param.args[0] instanceof String && isVpnIfaceName((String) param.args[0])) {
+                        if (isNetworkTransportCaller()) {
+                            return;
+                        }
                         param.setResult(null);
                     }
                 }

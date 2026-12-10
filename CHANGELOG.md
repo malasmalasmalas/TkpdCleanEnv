@@ -2,6 +2,26 @@
 
 Semua perubahan penting pada modul **TkpdCleanEnv** (`id.tkpd.cleanenv`) dicatat di berkas ini.
 
+## [1.3] - 2026-12-10
+
+### Diperbaiki
+- **Trafik Tokopedia tidak tertangkap Reqable saat anti-VPN / anti-proxy aktif:**
+  - Menghapus `libsscronet.so` dari target GOT patching di `tkpd_cleanenv.cpp` dan `NATIVE_TARGET_LIBS` di `TkpdCleanHook.java` agar Chromium Cronet (`libsscronet.so`) tetap melihat interface `tun0`, rute `/proc/net/*`, dan `ioctl` asli untuk Reqable, sementara `libmetasec_ov.so` dan `liboecsec_ov.so` tetap menerima hasil spoof bebas VPN.
+  - Menghapus hook global `ProxySelector.getDefault().select() -> Proxy.NO_PROXY` yang memaksa OkHttp melewati proxy Reqable.
+  - Mengubah seluruh hook proxy dan VPN Java (`Settings.*` kunci proxy, `System.getProperty`/`getProperties`, `ConnectivityManager`, `LinkProperties`, `NetworkInfo`, `NetworkCapabilities`, `NetworkInterface`) menjadi **caller-aware** (`isNetworkTransportCaller()`): pemanggil dari stack transport nyata (`com.ttnet.org.chromium.*`, `org.chromium.*`, `com.bytedance.ttnet.*`, `com.bytedance.frameworks.baselib.network.*`, `okhttp3.*`, `java.net.*`, `android.webkit.*`) dilewatkan ke nilai asli Reqable, sedangkan pemanggil detektor (`LX/Ygi;` PIPO Probe, `ms.bd.o.*`, `cs.bd.o.*`, `com.tts.mobsec.*`, `com.bytedance.pipo.*`) tetap menerima nilai bersih (`is_proxy=false`, `is_vpn=false`).
+
+### Ditambahkan
+- **Mode Sniff / Trace Java + Native Non-Frida (Opt-In):**
+  - Menambahkan `TkpdTracer.java` dan dukungan trace native (`nativeSetTraceConfig` + `trace_emit` di `tkpd_cleanenv.cpp`) yang nonaktif secara default (nol hook tambahan dan nol overhead bila file pemicu tidak ada).
+  - Aktif ketika file `/sdcard/Android/data/com.tokopedia.tkpd/files/tkpd_trace.enable` (atau `/data/user/0/com.tokopedia.tkpd/files/tkpd_trace.enable`) dibuat; merekam NDJSON ke `tkpd_trace.jsonl` (auto-rotate 25 MB) dan logcat tag `TkpdTrace`.
+  - Merekam jembatan Java <-> Native terverifikasi dari `Tokopedia_45.0.3.apk`: `ms.bd.o.k.a`, `com.tts.mobsec.matrix.CSProxy.a`, `onCallToAddSecurityFactor`, `frameSign`, `EncryptorUtil.ttEncrypt`, `JNIUtils.getInInfos`, `Sword.*`, `piposecuritysdk.Signature.*`, `ProbeService`, sanitasi stacktrace `ms.bd.o.o1`/`cs.bd.o.a1`, serta event native GOT (`got_patch`, properti, path tersembunyi, `/proc`, `ioctl`, `getifaddrs`, `popen`, `dlopen`, `dlsym`).
+  - Menambahkan utilitas `scripts/toggle_trace.sh` (aktivasi/tarik log lewat ADB tanpa `su`) dan `scripts/analyze_trace.py` (ringkasan & timeline NDJSON).
+
+### Diubah
+- Menaikkan versi aplikasi menjadi `versionCode = 4`, `versionName = "1.3"`.
+
+---
+
 ## [1.2] - 2026-12-10
 
 ### Diperbaiki

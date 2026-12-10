@@ -16,8 +16,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -271,23 +273,93 @@ static void sanitize_proc_buffer(ProcKind kind, std::string& s) {
 
 static std::mutex g_state_mu;
 static std::mutex g_got_mu;
+static std::mutex g_trace_mu;
+static std::atomic<bool> g_trace_enabled{false};
+static std::string g_trace_path;
 static std::unordered_map<const prop_info*, std::string> g_prop_cache;
 static std::unordered_map<int, ProcKind> g_fd_map;
 static std::unordered_map<FILE*, ProcKind> g_file_map;
 static std::unordered_set<uintptr_t> g_patched_bases;
+
+static std::string json_escape(const char* s, size_t max_len = 240) {
+    if (!s) return "";
+    std::string out;
+    out.reserve(64);
+    for (size_t i = 0; s[i] && i < max_len; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
+        else {
+            char hex[8];
+            snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned int>(c));
+            out += hex;
+        }
+    }
+    return out;
+}
+
+static void trace_emit(const char* ev, const char* in_val, const char* out_val = nullptr) {
+    if (!g_trace_enabled.load(std::memory_order_relaxed)) return;
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    long long ms = static_cast<long long>(ts.tv_sec) * 1000LL + (ts.tv_nsec / 1000000LL);
+    std::string line = "{\"ts\":";
+    line += std::to_string(ms);
+    line += ",\"pid\":";
+    line += std::to_string(static_cast<int>(getpid()));
+    line += ",\"tid\":";
+    line += std::to_string(static_cast<int>(gettid()));
+    line += ",\"layer\":\"native\",\"ev\":\"";
+    line += json_escape(ev, 48);
+    line += "\"";
+    if (in_val) {
+        line += ",\"in\":\"";
+        line += json_escape(in_val, 240);
+        line += "\"";
+    }
+    if (out_val) {
+        line += ",\"out\":\"";
+        line += json_escape(out_val, 180);
+        line += "\"";
+    }
+    line += "}\n";
+
+    std::lock_guard<std::mutex> lk(g_trace_mu);
+    if (g_trace_path.empty()) return;
+    struct stat st{};
+    if (stat(g_trace_path.c_str(), &st) == 0 && st.st_size >= 25 * 1024 * 1024) {
+        std::string bak = g_trace_path + ".1";
+        rename(g_trace_path.c_str(), bak.c_str());
+    }
+    int fd = open(g_trace_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, line.data(), line.size());
+        (void)ignored;
+        close(fd);
+    }
+}
 
 // ---- Hook wrappers (call real libc directly since libcleanenv.so is NOT GOT-patched) ----
 
 static int hook___system_property_get(const char* name, char* value) {
     const char* spoof = lookup_spoof_prop(name);
     if (spoof && value) {
+        trace_emit("prop_get_spoof", name, spoof);
         size_t len = strlen(spoof);
         if (len >= PROP_VALUE_MAX) len = PROP_VALUE_MAX - 1;
         memcpy(value, spoof, len);
         value[len] = '\0';
         return static_cast<int>(len);
     }
-    return __system_property_get(name, value);
+    int rc = __system_property_get(name, value);
+    if (g_trace_enabled.load(std::memory_order_relaxed) && name) {
+        trace_emit("prop_get", name, (rc > 0 && value) ? value : "");
+    }
+    return rc;
 }
 
 static const prop_info* hook___system_property_find(const char* name) {
@@ -295,8 +367,11 @@ static const prop_info* hook___system_property_find(const char* name) {
     if (pi) {
         const char* spoof = lookup_spoof_prop(name);
         if (spoof) {
+            trace_emit("prop_find_spoof", name, spoof);
             std::lock_guard<std::mutex> lk(g_state_mu);
             g_prop_cache[pi] = spoof;
+        } else if (g_trace_enabled.load(std::memory_order_relaxed) && name) {
+            trace_emit("prop_find", name, nullptr);
         }
     }
     return pi;
@@ -354,6 +429,7 @@ static inline bool needs_mode_arg(int flags) {
 
 static int hook_openat(int dirfd, const char* pathname, int flags, ...) {
     if (is_hidden_path(pathname)) {
+        trace_emit("open_hide", pathname, "ENOENT");
         errno = ENOENT;
         return -1;
     }
@@ -369,6 +445,7 @@ static int hook_openat(int dirfd, const char* pathname, int flags, ...) {
     if (fd >= 0) {
         ProcKind kind = proc_kind_for_path(pathname);
         if (kind != ProcKind::None) {
+            trace_emit("proc_open", pathname, nullptr);
             std::lock_guard<std::mutex> lk(g_state_mu);
             g_fd_map[fd] = kind;
         }
@@ -378,6 +455,7 @@ static int hook_openat(int dirfd, const char* pathname, int flags, ...) {
 
 static int hook_open(const char* pathname, int flags, ...) {
     if (is_hidden_path(pathname)) {
+        trace_emit("open_hide", pathname, "ENOENT");
         errno = ENOENT;
         return -1;
     }
@@ -393,6 +471,7 @@ static int hook_open(const char* pathname, int flags, ...) {
     if (fd >= 0) {
         ProcKind kind = proc_kind_for_path(pathname);
         if (kind != ProcKind::None) {
+            trace_emit("proc_open", pathname, nullptr);
             std::lock_guard<std::mutex> lk(g_state_mu);
             g_fd_map[fd] = kind;
         }
@@ -402,6 +481,7 @@ static int hook_open(const char* pathname, int flags, ...) {
 
 static FILE* hook_fopen(const char* pathname, const char* mode) {
     if (is_hidden_path(pathname)) {
+        trace_emit("fopen_hide", pathname, "ENOENT");
         errno = ENOENT;
         return nullptr;
     }
@@ -409,6 +489,7 @@ static FILE* hook_fopen(const char* pathname, const char* mode) {
     if (fp) {
         ProcKind kind = proc_kind_for_path(pathname);
         if (kind != ProcKind::None) {
+            trace_emit("proc_fopen", pathname, mode);
             std::lock_guard<std::mutex> lk(g_state_mu);
             g_file_map[fp] = kind;
         }
@@ -510,6 +591,7 @@ static ssize_t hook_readlinkat(int dirfd, const char* pathname, char* buf, size_
 
 static int hook_access(const char* pathname, int mode) {
     if (is_hidden_path(pathname)) {
+        trace_emit("access_hide", pathname, "ENOENT");
         errno = ENOENT;
         return -1;
     }
@@ -518,6 +600,7 @@ static int hook_access(const char* pathname, int mode) {
 
 static int hook_faccessat(int dirfd, const char* pathname, int mode, int flags) {
     if (is_hidden_path(pathname)) {
+        trace_emit("faccessat_hide", pathname, "ENOENT");
         errno = ENOENT;
         return -1;
     }
@@ -526,6 +609,7 @@ static int hook_faccessat(int dirfd, const char* pathname, int mode, int flags) 
 
 static int hook_stat(const char* pathname, struct stat* statbuf) {
     if (is_hidden_path(pathname)) {
+        trace_emit("stat_hide", pathname, "ENOENT");
         errno = ENOENT;
         return -1;
     }
@@ -577,6 +661,7 @@ static void refresh_got_hooks();
 
 static void* hook_dlopen(const char* filename, int flag) {
     void* res = dlopen(filename, flag);
+    if (filename) trace_emit("dlopen", filename, res ? "ok" : "null");
     if (res) {
         refresh_got_hooks();
     }
@@ -604,6 +689,7 @@ static int hook_ioctl(int fd, unsigned long request, ...) {
                 request == SIOCGIFINDEX || request == SIOCGIFHWADDR)) {
         auto* ifr = reinterpret_cast<struct ifreq*>(arg);
         if (is_vpn_iface(ifr->ifr_name)) {
+            trace_emit("ioctl_vpn_hide", ifr->ifr_name, "ENODEV");
             errno = ENODEV;
             return -1;
         }
@@ -642,6 +728,7 @@ static int hook_getifaddrs(struct ifaddrs** ifap) {
     if (rc != 0 || !ifap || !*ifap) return rc;
     for (struct ifaddrs* cur = *ifap; cur != nullptr; cur = cur->ifa_next) {
         if (cur->ifa_name && is_vpn_iface(cur->ifa_name)) {
+            trace_emit("getifaddrs_vpn_rename", cur->ifa_name, "eth/rmn");
             if (strncmp(cur->ifa_name, "tun", 3) == 0) {
                 cur->ifa_name[0] = 'e';
                 cur->ifa_name[1] = 't';
@@ -678,8 +765,10 @@ static FILE* hook_popen(const char* command, const char* type) {
                     contains_icase(command, "ksud") ||
                     contains_icase(command, "frida") ||
                     contains_icase(command, "xposed"))) {
+        trace_emit("popen_neutralize", command, "/system/bin/true");
         return popen("/system/bin/true", type);
     }
+    if (command) trace_emit("popen", command, type);
     FILE* fp = popen(command, type);
     if (fp && command && (contains_icase(command, "ip ") ||
                           contains_icase(command, "ifconfig") ||
@@ -694,8 +783,10 @@ static FILE* hook_popen(const char* command, const char* type) {
 static void* hook_dlsym(void* handle, const char* symbol) {
     if (symbol) {
         if (void* repl = lookup_replacement(symbol)) {
+            trace_emit("dlsym_intercept", symbol, "hooked");
             return repl;
         }
+        trace_emit("dlsym", symbol, nullptr);
     }
     return dlsym(handle, symbol);
 }
@@ -783,8 +874,9 @@ static bool is_target_module(const char* path) {
         strncmp(path, "/system_ext/", 12) == 0 || strncmp(path, "/odm/", 5) == 0) {
         return false;
     }
-    // Patch ONLY verified security, anti-fraud, and network libraries; avoid touching
-    // unrelated runtime libraries (libkeva.so, libc++_shared.so, libshadowhook.so, libavocadoguard.so).
+    // Patch ONLY verified security, anti-fraud, and crypto libraries; leave libsscronet.so
+    // (Chromium Cronet transport) and runtime libs (libkeva.so, libc++_shared.so, libshadowhook.so,
+    // libavocadoguard.so) untouched so Reqable VPN/Proxy traffic capture works normally.
     return strstr(path, "libmetasec_ov.so") != nullptr ||
            strstr(path, "liboecsec_ov.so") != nullptr ||
            strstr(path, "libEncryptor.so") != nullptr ||
@@ -792,8 +884,7 @@ static bool is_target_module(const char* path) {
            strstr(path, "libbdsword.so") != nullptr ||
            strstr(path, "libttcrypto.so") != nullptr ||
            strstr(path, "libpipo-security-sdk.so") != nullptr ||
-           strstr(path, "libbcabridgelibrary.so") != nullptr ||
-           strstr(path, "libsscronet.so") != nullptr;
+           strstr(path, "libbcabridgelibrary.so") != nullptr;
 }
 
 static uintptr_t normalize_dyn_ptr(uintptr_t base, uintptr_t val) {
@@ -882,6 +973,7 @@ static int phdr_cb(struct dl_phdr_info* info, size_t /*size*/, void* /*data*/) {
     }
     if (!symtab || !strtab) return 0;
 
+    size_t patched_slots = 0;
     auto process_rel = [&](uintptr_t table, uintptr_t sz, bool is_rela) {
         if (!table || !sz) return;
         size_t stride = is_rela ? sizeof(Elf_Rela) : sizeof(Elf_Rel);
@@ -906,6 +998,7 @@ static int phdr_cb(struct dl_phdr_info* info, size_t /*size*/, void* /*data*/) {
             void* repl = lookup_replacement(sym_name);
             if (repl) {
                 patch_got_slot(base + r_offset, repl, relro_start, relro_end);
+                ++patched_slots;
             }
         }
     };
@@ -919,6 +1012,12 @@ static int phdr_cb(struct dl_phdr_info* info, size_t /*size*/, void* /*data*/) {
     if (rela && relasz) {
         process_rel(rela, relasz, true);
     }
+    if (g_trace_enabled.load(std::memory_order_relaxed)) {
+        char summary[96];
+        snprintf(summary, sizeof(summary), "base=0x%lx slots=%zu",
+                 static_cast<unsigned long>(base), patched_slots);
+        trace_emit("got_patch", info->dlpi_name, summary);
+    }
     return 0;
 }
 
@@ -928,6 +1027,22 @@ static void refresh_got_hooks() {
 }
 
 }  // namespace
+
+extern "C" JNIEXPORT void JNICALL
+Java_id_tkpd_cleanenv_TkpdCleanHook_nativeSetTraceConfig(JNIEnv* env, jclass, jboolean enabled, jstring jpath) {
+    std::lock_guard<std::mutex> lk(g_trace_mu);
+    if (enabled && jpath) {
+        const char* p = env->GetStringUTFChars(jpath, nullptr);
+        if (p) {
+            g_trace_path = p;
+            env->ReleaseStringUTFChars(jpath, p);
+            g_trace_enabled.store(true, std::memory_order_release);
+            return;
+        }
+    }
+    g_trace_enabled.store(false, std::memory_order_release);
+    g_trace_path.clear();
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_id_tkpd_cleanenv_TkpdCleanHook_nativeInitHooks(JNIEnv*, jclass) {
